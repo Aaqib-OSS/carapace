@@ -92,14 +92,31 @@ function makeBuildPayload(
 }
 
 describe('v1 BigInt compute unit and priority fee math', () => {
-  it('computes ceil(unitsConsumed * 1.2) capped at 1,400,000', () => {
-    expect(computeV1ComputeUnitLimit(100_000n)).toBe(120_000);
-    expect(computeV1ComputeUnitLimit(100_001n)).toBe(120_002);
+  it('adds proactive headroom and caps the v1 compute unit limit', () => {
+    expect(computeV1ComputeUnitLimit(100_000n)).toBe(200_000);
+    expect(computeV1ComputeUnitLimit(100_001n)).toBe(200_001);
+    expect(computeV1ComputeUnitLimit(221_849n)).toBe(321_849);
+    expect(computeV1ComputeUnitLimit(400_000n)).toBe(520_000);
     expect(computeV1ComputeUnitLimit(1_200_000n)).toBe(
       V1_MAX_COMPUTE_UNIT_LIMIT,
     );
     expect(computeV1ComputeUnitLimit(null)).toBe(V1_MAX_COMPUTE_UNIT_LIMIT);
     expect(computeV1ComputeUnitLimit(0n)).toBe(V1_MAX_COMPUTE_UNIT_LIMIT);
+  });
+
+  it("honours Jupiter's SetComputeUnitLimit instruction", () => {
+    const data = Buffer.alloc(5);
+    data[0] = 2;
+    data.writeUInt32LE(900_000, 1);
+    expect(
+      computeV1ComputeUnitLimit(100_000n, [
+        {
+          programId: COMPUTE_BUDGET_PROGRAM_ID,
+          accounts: [],
+          data: data.toString('base64'),
+        },
+      ]),
+    ).toBe(900_000);
   });
 
   it('clamps computeUnitPrice and computes ceil priorityFeeLamports', () => {
@@ -276,14 +293,22 @@ describe('SolanaGuardService v1 build, 2-pass sim, guard gate, and status read',
   const FINALIZED_BLOCKHASH = '9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin';
   function mockBuild({
     hashFailures = [],
+    computeBudgetFailures = [],
     failSim = 0,
+    failError,
+    failLogs = [],
+    failUnitsConsumed = 50_000,
     unavailable = false,
     diagnostics = false,
     sameConfirmedHash = false,
     rpcUrl,
   }: {
     hashFailures?: number[];
+    computeBudgetFailures?: number[];
     failSim?: number;
+    failError?: unknown;
+    failLogs?: string[];
+    failUnitsConsumed?: number;
     unavailable?: boolean;
     diagnostics?: boolean;
     sameConfirmedHash?: boolean;
@@ -336,13 +361,27 @@ describe('SolanaGuardService v1 build, 2-pass sim, guard gate, and status read',
         return jsonResponse({
           result: { value: { err: 'BlockhashNotFound', logs: [] } },
         });
+      if (computeBudgetFailures.includes(transactions.length)) {
+        return jsonResponse({
+          result: {
+            value: {
+              err: { InstructionError: [2, 'ComputationalBudgetExceeded'] },
+              logs: [],
+              unitsConsumed: 266_219,
+            },
+          },
+        });
+      }
       if (transactions.length === failSim) {
         return jsonResponse({
           result: {
             value: {
-              err: { InstructionError: [0, { Custom: 6001 }] },
-              logs: ['custom program error: 0x1771'],
-              unitsConsumed: 50_000,
+              err: failError ?? { InstructionError: [0, { Custom: 6001 }] },
+              logs:
+                failError === undefined
+                  ? ['custom program error: 0x1771']
+                  : failLogs,
+              unitsConsumed: failUnitsConsumed,
             },
           },
         });
@@ -465,9 +504,9 @@ describe('SolanaGuardService v1 build, 2-pass sim, guard gate, and status read',
       takerPublicKey: TAKER,
       outputAtaAddress: null,
     });
-    // 150_000 * 1.2 = 180_000 CU; clamped price 1_000_000 => 180_000 lamports priority fee
-    expect(inspected.computeUnitLimit).toBe(180_000);
-    expect(inspected.priorityFeeLamports).toBe(180_000n);
+    // 150_000 + 100_000 CU headroom; clamped price 1_000_000 => 250_000 lamports.
+    expect(inspected.computeUnitLimit).toBe(250_000);
+    expect(inspected.priorityFeeLamports).toBe(250_000n);
     expect(inspected.loadedAccountsDataSizeLimit).toBe(
       V1_LOADED_ACCOUNTS_DATA_SIZE_LIMIT,
     );
@@ -521,6 +560,124 @@ describe('SolanaGuardService v1 build, 2-pass sim, guard gate, and status read',
     );
     expect(messages[2]).toEqual({ ...messages[1], lifetimeToken: BLOCKHASH });
     expect(messages[1]?.lifetimeToken).not.toBe(BLOCKHASH);
+  });
+  it('steps up the CU limit after compute exhaustion on a refreshed blockhash', async () => {
+    const { service, transactions, simConfigs, refreshes } = mockBuild({
+      hashFailures: [2],
+      computeBudgetFailures: [3],
+    });
+    const result = await service.buildSafeRouteSwap(request);
+
+    expect(refreshes).toEqual([[{ commitment: 'confirmed' }]]);
+    expect(transactions).toHaveLength(4);
+    expect(result.unsignedTransactionBase64).toBe(transactions[3]);
+    expect(simConfigs[3]).toEqual(simConfigs[2]);
+
+    const inspected = transactions.map((unsignedTransactionBase64) =>
+      inspectCompiledV1SwapTransaction({
+        unsignedTransactionBase64,
+        takerPublicKey: TAKER,
+        outputAtaAddress: null,
+      }),
+    );
+    expect(inspected.map((tx) => tx.computeUnitLimit)).toEqual([
+      V1_MAX_COMPUTE_UNIT_LIMIT,
+      250_000,
+      250_000,
+      600_000,
+    ]);
+    expect(inspected[3]?.loadedAccountsDataSizeLimit).toBe(
+      V1_LOADED_ACCOUNTS_DATA_SIZE_LIMIT,
+    );
+    expect(inspected[3]?.priorityFeeLamports).toBe(600_000n);
+  });
+  it('retries ProgramFailedToComplete when Agave logs CU-meter exhaustion', async () => {
+    const { service, transactions } = mockBuild({
+      failSim: 2,
+      failError: { InstructionError: [2, 'ProgramFailedToComplete'] },
+      failLogs: [
+        'Program JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4 failed: exceeded CUs meter at BPF instruction',
+      ],
+      failUnitsConsumed: 200_000,
+    });
+    const result = await service.buildSafeRouteSwap(request);
+    expect(result.unsignedTransactionBase64).toBe(transactions[2]);
+    expect(transactions).toHaveLength(3);
+    const inspected = transactions.map((unsignedTransactionBase64) =>
+      inspectCompiledV1SwapTransaction({
+        unsignedTransactionBase64,
+        takerPublicKey: TAKER,
+        outputAtaAddress: null,
+      }),
+    );
+    expect(inspected.map((tx) => tx.computeUnitLimit)).toEqual([
+      V1_MAX_COMPUTE_UNIT_LIMIT,
+      250_000,
+      600_000,
+    ]);
+    expect(inspected[2]?.priorityFeeLamports).toBe(600_000n);
+  });
+  it('retries ProgramFailedToComplete when unitsConsumed reaches the attempted CU limit', async () => {
+    const { service, transactions } = mockBuild({
+      failSim: 2,
+      failError: { InstructionError: [2, 'ProgramFailedToComplete'] },
+      failUnitsConsumed: 250_000,
+    });
+    const result = await service.buildSafeRouteSwap(request);
+    expect(result.unsignedTransactionBase64).toBe(transactions[2]);
+    expect(transactions).toHaveLength(3);
+    const inspected = transactions.map((unsignedTransactionBase64) =>
+      inspectCompiledV1SwapTransaction({
+        unsignedTransactionBase64,
+        takerPublicKey: TAKER,
+        outputAtaAddress: null,
+      }),
+    );
+    expect(inspected.map((tx) => tx.computeUnitLimit)).toEqual([
+      V1_MAX_COMPUTE_UNIT_LIMIT,
+      250_000,
+      600_000,
+    ]);
+    expect(inspected[2]?.priorityFeeLamports).toBe(600_000n);
+  });
+  it('fails closed when final v1 simulation reports ProgramFailedToComplete', async () => {
+    const { service, transactions, refreshes } = mockBuild({
+      failSim: 2,
+      failError: { InstructionError: [2, 'ProgramFailedToComplete'] },
+    });
+
+    await expect(service.buildSafeRouteSwap(request)).rejects.toMatchObject({
+      pass: 'final',
+      statusCode: 422,
+      retryable: false,
+      blockhashRefreshed: false,
+      blockhashRefreshAttempts: 0,
+    });
+    expect(transactions).toHaveLength(2);
+    expect(refreshes).toHaveLength(0);
+  });
+  it('preserves an escalated CU limit across a subsequent blockhash refresh', async () => {
+    const { service, transactions, refreshes } = mockBuild({
+      computeBudgetFailures: [2],
+      hashFailures: [3],
+    });
+    const result = await service.buildSafeRouteSwap(request);
+    expect(refreshes).toEqual([[{ commitment: 'confirmed' }]]);
+    expect(result.unsignedTransactionBase64).toBe(transactions[3]);
+    expect(transactions).toHaveLength(4);
+    const inspected = transactions.map((unsignedTransactionBase64) =>
+      inspectCompiledV1SwapTransaction({
+        unsignedTransactionBase64,
+        takerPublicKey: TAKER,
+        outputAtaAddress: null,
+      }),
+    );
+    expect(inspected.map((tx) => tx.computeUnitLimit)).toEqual([
+      V1_MAX_COMPUTE_UNIT_LIMIT,
+      250_000,
+      600_000,
+      600_000,
+    ]);
   });
   it('escalates v1 final BlockhashNotFound from confirmed to finalized and caps TTL to 45s', async () => {
     const { service, transactions, refreshes } = mockBuild({
