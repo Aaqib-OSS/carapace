@@ -398,8 +398,46 @@ function assertSwapFunding(params: {
 
 type SimulationPass = 'initial' | 'final';
 
+function isComputeBudgetExceeded(
+  err: unknown,
+  logs: readonly string[],
+  unitsConsumed: bigint | null,
+  attemptedComputeUnitLimit?: number | undefined,
+): boolean {
+  let parsed = err;
+  if (typeof parsed === 'string') {
+    try {
+      parsed = JSON.parse(parsed) as unknown;
+    } catch {
+      return false;
+    }
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return false;
+  }
+  const instructionError = (parsed as Record<string, unknown>).InstructionError;
+  if (!Array.isArray(instructionError)) {
+    return false;
+  }
+  if (instructionError[1] === 'ComputationalBudgetExceeded') {
+    return true;
+  }
+  if (instructionError[1] !== 'ProgramFailedToComplete') {
+    return false;
+  }
+  const hasComputeMeterLog = logs.some((line) =>
+    /exceeded CUs meter|exceeded maximum number of instructions/i.test(line),
+  );
+  const reachedAttemptedLimit =
+    attemptedComputeUnitLimit !== undefined &&
+    unitsConsumed !== null &&
+    unitsConsumed >= BigInt(attemptedComputeUnitLimit);
+  return hasComputeMeterLog || reachedAttemptedLimit;
+}
+
 export class PreSignSimulationFailedError extends Error {
   readonly blockhashNotFound: boolean;
+  readonly computeBudgetExceeded: boolean;
   readonly blockhashRefreshed: boolean;
   readonly blockhashRefreshAttempts: number;
   readonly retryable: boolean;
@@ -417,6 +455,7 @@ export class PreSignSimulationFailedError extends Error {
 
   constructor(params: {
     readonly blockhashNotFound?: boolean | undefined;
+    readonly computeBudgetExceeded?: boolean | undefined;
     readonly blockhashRefreshed?: boolean | undefined;
     readonly blockhashRefreshAttempts?: number | undefined;
     readonly retryable?: boolean | undefined;
@@ -434,6 +473,7 @@ export class PreSignSimulationFailedError extends Error {
     super(params.message);
     this.name = 'PreSignSimulationFailedError';
     this.blockhashNotFound = params.blockhashNotFound ?? false;
+    this.computeBudgetExceeded = params.computeBudgetExceeded ?? false;
     this.blockhashRefreshed = params.blockhashRefreshed ?? false;
     this.blockhashRefreshAttempts = params.blockhashRefreshAttempts ?? 0;
     this.retryable = params.retryable ?? this.blockhashNotFound;
@@ -1401,6 +1441,7 @@ export class SolanaGuardService {
     readonly unsignedTransactionBase64: string;
     readonly pass: SimulationPass;
     readonly retryWithoutReplacement?: boolean;
+    readonly attemptedComputeUnitLimit?: number | undefined;
     readonly lifetime?: JupiterBuildPayload['blockhashWithMetadata'];
     readonly guard: SolanaGuardResponse;
     readonly transactionVersion: SolanaTransactionVersion;
@@ -1443,6 +1484,12 @@ export class SolanaGuardService {
       const rawErr = sanitizeSimulationRawError(sim.err, rpcUrl);
       throw new PreSignSimulationFailedError({
         blockhashNotFound: sim.err === 'BlockhashNotFound',
+        computeBudgetExceeded: isComputeBudgetExceeded(
+          sim.err,
+          sim.logs,
+          sim.unitsConsumed,
+          params.attemptedComputeUnitLimit,
+        ),
         pass: params.pass,
         message:
           sim.reason !== null
@@ -1554,6 +1601,7 @@ export class SolanaGuardService {
         }
         const enriched = new PreSignSimulationFailedError({
           blockhashNotFound: false,
+          computeBudgetExceeded: error.computeBudgetExceeded,
           blockhashRefreshed: true,
           blockhashRefreshAttempts: refreshedAttempts.length,
           retryable: false,
@@ -1735,6 +1783,7 @@ export class SolanaGuardService {
         unsignedTransactionBase64: sizingAssembled.unsignedTransactionBase64,
         pass: 'initial',
         retryWithoutReplacement: true,
+        attemptedComputeUnitLimit: V1_MAX_COMPUTE_UNIT_LIMIT,
         lifetime: params.buildPayload.blockhashWithMetadata,
         guard: params.guard,
         transactionVersion: 1,
@@ -1747,16 +1796,27 @@ export class SolanaGuardService {
       throw error;
     }
 
-    const computeUnitLimit = computeV1ComputeUnitLimit(unitsConsumed);
-    const priorityFeeLamports = computeV1PriorityFeeLamports(
-      params.buildPayload.computeUnitPriceMicroLamports,
-      computeUnitLimit,
-      this.config.maxComputeUnitPriceMicroLamports ??
-        DEFAULT_MAX_COMPUTE_UNIT_PRICE_MICRO_LAMPORTS,
+    const computeUnitLimit = computeV1ComputeUnitLimit(
+      unitsConsumed,
+      params.buildPayload.computeBudgetInstructions,
     );
+    const maxComputeUnitPriceMicroLamports =
+      this.config.maxComputeUnitPriceMicroLamports ??
+      DEFAULT_MAX_COMPUTE_UNIT_PRICE_MICRO_LAMPORTS;
+    let activeComputeUnitLimit = computeUnitLimit;
+    let computeBudgetRetryUsed = false;
+    const computePriorityFeeLamports = (unitLimit: number) =>
+      computeV1PriorityFeeLamports(
+        params.buildPayload.computeUnitPriceMicroLamports,
+        unitLimit,
+        maxComputeUnitPriceMicroLamports,
+      );
     const finalize = async (
       lifetime: JupiterBuildPayload['blockhashWithMetadata'],
     ) => {
+      const priorityFeeLamports = computePriorityFeeLamports(
+        activeComputeUnitLimit,
+      );
       const assembled = assembleV1SwapWithMemoTransaction({
         takerPublicKey: params.request.takerPublicKey,
         buildPayload: {
@@ -1766,7 +1826,10 @@ export class SolanaGuardService {
         memoText: candidateMemo,
         outputMint: params.request.mint,
         outputTokenProgram: params.outputTokenProgram,
-        config: { computeUnitLimit, priorityFeeLamports },
+        config: {
+          computeUnitLimit: activeComputeUnitLimit,
+          priorityFeeLamports,
+        },
       });
       const preflight = await params.checkFunding(assembled);
       await this.simulateOrThrow({
@@ -1776,15 +1839,41 @@ export class SolanaGuardService {
         guard: params.guard,
         transactionVersion: 1,
         rpcOptions: params.rpcOptions,
+        attemptedComputeUnitLimit: activeComputeUnitLimit,
       });
       return { assembled, preflight };
+    };
+    const finalizeWithComputeBudgetRetry = async (
+      lifetime: JupiterBuildPayload['blockhashWithMetadata'],
+    ) => {
+      try {
+        return await finalize(lifetime);
+      } catch (error) {
+        if (
+          !(error instanceof PreSignSimulationFailedError) ||
+          !error.computeBudgetExceeded ||
+          computeBudgetRetryUsed ||
+          activeComputeUnitLimit >= V1_MAX_COMPUTE_UNIT_LIMIT
+        ) {
+          throw error;
+        }
+        computeBudgetRetryUsed = true;
+        activeComputeUnitLimit = Math.min(
+          Math.max(activeComputeUnitLimit * 2, 600_000),
+          V1_MAX_COMPUTE_UNIT_LIMIT,
+        );
+        return finalize(lifetime);
+      }
     };
 
     const retried = await this.retryWithFreshBlockhash({
       rpcOptions: params.rpcOptions,
       initialLifetime: params.buildPayload.blockhashWithMetadata,
-      attempt: () => finalize(params.buildPayload.blockhashWithMetadata),
-      retryWithLifetime: (lifetime) => finalize(lifetime),
+      attempt: () =>
+        finalizeWithComputeBudgetRetry(
+          params.buildPayload.blockhashWithMetadata,
+        ),
+      retryWithLifetime: (lifetime) => finalizeWithComputeBudgetRetry(lifetime),
     });
     return {
       ...retried.value,
