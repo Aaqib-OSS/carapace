@@ -93,12 +93,28 @@ interface OfflineRwaSeedMint {
   readonly underlyingTicker: string;
 }
 
+// xStocks v2 /assets/AAPLx, deployments[network=Solana], 2026-12-28 (#68).
+const AAPLX_MINT = 'XsbEhLAtcf6HdfpFZ5xEMdqW8nfAvcsP5bdudRLJzJp';
+// Official Solana deployment reported in #64, /api/v2/public/assets/SPYx.
+const SPYX_MINT = 'XsoCS1TfEyfFhfvj8EtZ528L3CaKBDBRqRapnBbDF2W';
 const NVDAX_MINT = 'Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh';
 export const TSLAX_MINT = 'XsDoVfqeBukxuZHWhdvWHBhgEHjGNst4MLodqsJHzoB';
 
 export const OFFLINE_RWA_SEED_MINTS: Readonly<
   Record<string, OfflineRwaSeedMint>
 > = Object.freeze({
+  [AAPLX_MINT]: Object.freeze({
+    mint: AAPLX_MINT,
+    issuerId: XSTOCKS_ISSUER_ID,
+    symbol: 'AAPLx',
+    underlyingTicker: 'AAPL',
+  }),
+  [SPYX_MINT]: Object.freeze({
+    mint: SPYX_MINT,
+    issuerId: XSTOCKS_ISSUER_ID,
+    symbol: 'SPYx',
+    underlyingTicker: 'SPY',
+  }),
   [NVDAX_MINT]: Object.freeze({
     mint: NVDAX_MINT,
     issuerId: XSTOCKS_ISSUER_ID,
@@ -125,22 +141,21 @@ export interface CanonicalRwaEntry {
 export const CANONICAL_RWA_REGISTRY: Readonly<
   Record<string, CanonicalRwaEntry>
 > = Object.freeze({
-  [NVDAX_MINT]: Object.freeze({
-    mint: NVDAX_MINT,
-    kind: 'XSTOCK' as const,
-    symbol: 'NVDAx',
-    underlyingTicker: 'NVDA',
-    canonicalPermanentDelegate: xstockRoles.delegate,
-    canonicalIssuerAuthorities: XSTOCKS_AUTHORITY_LIST,
-  }),
-  [TSLAX_MINT]: Object.freeze({
-    mint: TSLAX_MINT,
-    kind: 'XSTOCK' as const,
-    symbol: 'TSLAx',
-    underlyingTicker: 'TSLA',
-    canonicalPermanentDelegate: xstockRoles.delegate,
-    canonicalIssuerAuthorities: XSTOCKS_AUTHORITY_LIST,
-  }),
+  ...Object.fromEntries(
+    Object.values(OFFLINE_RWA_SEED_MINTS).map(
+      ({ mint, symbol, underlyingTicker }) => [
+        mint,
+        Object.freeze({
+          mint,
+          kind: 'XSTOCK' as const,
+          symbol,
+          underlyingTicker,
+          canonicalPermanentDelegate: xstockRoles.delegate,
+          canonicalIssuerAuthorities: XSTOCKS_AUTHORITY_LIST,
+        }),
+      ],
+    ),
+  ),
   [USDC_MINT]: Object.freeze({
     mint: USDC_MINT,
     kind: 'REGULATED_STABLECOIN' as const,
@@ -161,6 +176,8 @@ export const CANONICAL_RWA_REGISTRY: Readonly<
 
 export const XSTOCKS_MINT_TO_UNDERLYING: Readonly<Record<string, string>> =
   Object.freeze({
+    [AAPLX_MINT]: 'AAPL',
+    [SPYX_MINT]: 'SPY',
     [NVDAX_MINT]: 'NVDA',
     [TSLAX_MINT]: 'TSLA',
   });
@@ -242,7 +259,11 @@ export function verifyIssuerRoles(
   if (
     account.tokenProgram !== (stock ? 'token-2022' : 'spl-token') ||
     account.mintAuthority !== roles.mintAuthority ||
-    account.freezeAuthority !== freeze
+    account.freezeAuthority !== freeze ||
+    (stock &&
+      !account.token2022Extensions.some(
+        ({ type }) => type === 'permanentDelegate',
+      ))
   )
     return false;
   return account.token2022Extensions.every(({ type, details }) => {
