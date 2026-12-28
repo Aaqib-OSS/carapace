@@ -100,6 +100,7 @@ export {
   type JupiterBuildPayload,
   JupiterBuildResponseSchema,
   type JupiterInstruction,
+  JupiterBuildRateLimitError,
   JupiterInstructionAccountSchema,
   JupiterInstructionSchema,
   type JupiterSimulationOptions,
