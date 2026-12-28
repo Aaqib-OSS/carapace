@@ -81,11 +81,17 @@ export function formatXStockSpreadText(guard: SolanaGuardResponse): string {
     xstockPeg.referenceSource,
     xstockPeg.referenceSourceUrl,
   );
-  const multiplierPrefix = formatScaledMultiplierPrefix(
-    xstockPeg.scaledUiMultiplier,
-    xstockPeg.dexPriceUsd,
-  );
+  const multiplierPrefix =
+    xstockPeg.dexPriceSource === 'JUPITER_USDC_EXECUTION'
+      ? `Jupiter execution ${formatUsdPrice(xstockPeg.dexPriceUsd)}/share (USDC) · `
+      : formatScaledMultiplierPrefix(
+          xstockPeg.scaledUiMultiplier,
+          xstockPeg.dexPriceUsd,
+        );
   const tags = [
+    ...(xstockPeg.dexPriceUnavailableReason
+      ? [`DEX unavailable (${xstockPeg.dexPriceUnavailableReason})`]
+      : []),
     xstockPeg.referenceStatus,
     ...(xstockPeg.marketSession ? [xstockPeg.marketSession] : []),
     ...(xstockPeg.referenceAgeSeconds !== null
@@ -106,6 +112,12 @@ export function KpiStrip({
 }: KpiStripProps): ReactElement {
   const { telemetry } = guard;
   const { market: coingecko, jupiterSimulation, xstockPeg } = telemetry;
+  const execution = xstockPeg.dexPriceSource === 'JUPITER_USDC_EXECUTION';
+  const pegLabel = execution
+    ? 'Jupiter execution for this trade size vs. equity reference'
+    : xstockPeg.dexPriceUsd === null
+      ? 'xStock equity reference'
+      : XSTOCK_COMPUTED_LABEL;
   const cgBadge = getTelemetrySourceBadge(coingecko.attribution);
   const solscanUrl = `https://solscan.io/token/${guard.mint}`;
 
@@ -204,20 +216,25 @@ export function KpiStrip({
       {xstockPeg.isXStock ? (
         <div className="c-xstock-bar">
           <div>
-            <strong>{XSTOCK_COMPUTED_LABEL}</strong>{' '}
+            <strong>{pegLabel}</strong>{' '}
             <span className="mono-tabular">
               ({formatXStockSpreadText(guard)})
             </span>
           </div>
           <div className="c-xstock-citations">
-            {coingecko.attribution && (
+            {(execution ||
+              (xstockPeg.dexPriceUsd !== null && coingecko.attribution)) && (
               <a
-                href={coingecko.sourceUrl}
+                href={
+                  execution
+                    ? `https://jup.ag/swap?sell=${jupiterSimulation.inputMint}&buy=${guard.mint}`
+                    : coingecko.sourceUrl
+                }
                 target="_blank"
                 rel="noopener noreferrer"
                 className="c-source-link"
               >
-                CoinGecko DEX ↗
+                {execution ? 'Jupiter ↗' : 'CoinGecko DEX ↗'}
               </a>
             )}
             <a

@@ -49,7 +49,9 @@ import {
 } from './ata.js';
 import {
   SCALE_1E8,
+  computeJupiterImpliedPrice1e8,
   formatBpsPercent,
+  parseAtomicBigInt,
   parseDecimalToFixed1e8,
 } from './bigint-math.js';
 import { broadcastRejectSummary } from './broadcast-error.js';
@@ -917,6 +919,30 @@ function buildDegradedXStock(
 
 function displaySymbol(mint: string) {
   return mint === 'JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN' ? 'JUP' : null;
+}
+function executionPrice(
+  order: ParsedJupiterRoundTrip,
+  usdcPair: boolean,
+  isBuy: boolean,
+  decimals: number | null,
+) {
+  if (!usdcPair) return { price: null, reason: 'NON_USDC_PAIR' } as const;
+  if (!order.entryMatchesRequest || !order.entryRouteAvailable)
+    return { price: null, reason: 'NO_MATCHING_ORDER' } as const;
+  const input = parseAtomicBigInt(order.inputAmountAtomic);
+  const output = parseAtomicBigInt(order.entryOutAmountAtomic);
+  // USDC atomic amounts use six decimals. Peg prices use eight.
+  const price =
+    input && output && decimals !== null
+      ? computeJupiterImpliedPrice1e8(
+          (isBuy ? input : output) * 100n,
+          isBuy ? output : input,
+          decimals,
+        )
+      : null;
+  if (!price)
+    return { price: null, reason: 'INVALID_AMOUNT_OR_DECIMALS' } as const;
+  return { price, reason: null } as const;
 }
 type GuardInputs = {
   readonly request: SolanaGuardRequest;
@@ -2635,6 +2661,7 @@ export class SolanaGuardService {
   }
 
   private async runEquityReferenceForMint(params: {
+    readonly execution: ReturnType<typeof executionPrice>;
     readonly detection: XStockDetectionResult;
     readonly mint: string;
     readonly coingecko: ParsedCoinGeckoTelemetry | null;
@@ -2648,9 +2675,11 @@ export class SolanaGuardService {
       params.fallbackSymbol ??
       params.coingecko?.symbol ??
       null;
-    return fetchXStockEquityPeg(
+    const marketPrice = params.coingecko?.priceUsd1e8;
+    const useMarket = marketPrice != null && marketPrice > 0n;
+    const result = await fetchXStockEquityPeg(
       params.detection,
-      params.coingecko?.priceUsd1e8 ?? null,
+      useMarket ? marketPrice : params.execution.price,
       {
         diaLuminaEnabled: this.config.diaLuminaEnabled,
         xstocksIssuerQuoteFallback: this.config.xstocksIssuerQuoteFallback,
@@ -2683,9 +2712,26 @@ export class SolanaGuardService {
         },
       ),
     );
+
+    return {
+      ...result,
+      dexPriceSource:
+        result.dexPriceUsd === null
+          ? null
+          : useMarket
+            ? 'MARKET_PROVIDER'
+            : 'JUPITER_USDC_EXECUTION',
+      dexPriceUnavailableReason:
+        result.dexPriceUsd !== null
+          ? null
+          : useMarket
+            ? 'INVALID_MULTIPLIER'
+            : (params.execution.reason ?? 'INVALID_MULTIPLIER'),
+    };
   }
 
   private async resolveInputXStockEvaluation(params: {
+    readonly execution: ReturnType<typeof executionPrice>;
     readonly inputMint: string;
     readonly inputMintMeta: InputMintMetadata;
     readonly inputCoinGeckoPrefetched: ParsedCoinGeckoTelemetry | null;
@@ -2740,6 +2786,7 @@ export class SolanaGuardService {
     }
 
     const xstock = await this.runEquityReferenceForMint({
+      execution: params.execution,
       detection,
       mint: params.inputMint,
       coingecko: inputCoinGecko,
@@ -2760,6 +2807,7 @@ export class SolanaGuardService {
   }
 
   private async resolveLiveXStockEvaluation(params: {
+    readonly jupiter: ParsedJupiterRoundTrip;
     readonly request: SolanaGuardRequest;
     readonly solanaMint: ParsedSolanaMintAccount;
     readonly coingecko: ParsedCoinGeckoTelemetry;
@@ -2792,6 +2840,14 @@ export class SolanaGuardService {
 
     if (targetDetection.isXStock) {
       const xstock = await this.runEquityReferenceForMint({
+        execution: executionPrice(
+          params.jupiter,
+          params.request.inputMint === USDC_MINT,
+          true,
+          params.solanaMint.isMint && !params.solanaMint.degraded
+            ? params.solanaMint.decimals
+            : null,
+        ),
         detection: targetDetection,
         mint: params.request.mint,
         coingecko: params.coingecko,
@@ -2815,6 +2871,12 @@ export class SolanaGuardService {
       !KNOWN_INPUT_MINT_META[params.request.inputMint]
     ) {
       return this.resolveInputXStockEvaluation({
+        execution: executionPrice(
+          params.jupiter,
+          params.request.mint === USDC_MINT,
+          false,
+          params.inputMintMeta.decimals,
+        ),
         inputMint: params.request.inputMint,
         inputMintMeta: params.inputMintMeta,
         inputCoinGeckoPrefetched: params.inputCoinGeckoPrefetched,
@@ -2964,6 +3026,7 @@ export class SolanaGuardService {
           : null;
 
     const xstockEval = await this.resolveLiveXStockEvaluation({
+      jupiter,
       request,
       solanaMint,
       coingecko,
@@ -3002,9 +3065,13 @@ export class SolanaGuardService {
       ...(xstockEval.xstockSourceUrl !== undefined
         ? { xstockSourceUrl: xstockEval.xstockSourceUrl }
         : {}),
-      ...(xstockEval.xstockDexSourceUrl !== undefined
-        ? { xstockDexSourceUrl: xstockEval.xstockDexSourceUrl }
-        : {}),
+      ...(xstockEval.xstock.dexPriceSource === 'JUPITER_USDC_EXECUTION'
+        ? {
+            xstockDexSourceUrl: `https://jup.ag/swap?sell=${request.inputMint}&buy=${request.mint}`,
+          }
+        : xstockEval.xstockDexSourceUrl !== undefined
+          ? { xstockDexSourceUrl: xstockEval.xstockDexSourceUrl }
+          : {}),
       inputMintMeta,
       partial,
       listedRwaMints: new Set(issuerMints.keys()),
@@ -3196,6 +3263,13 @@ export class SolanaGuardService {
         marketSession: params.xstock.marketSession,
         xstockTradingOpen: params.xstock.xstockTradingOpen,
         referenceAgeSeconds: params.xstock.ageSeconds,
+        ...(params.xstock.dexPriceSource !== undefined
+          ? {
+              dexPriceSource: params.xstock.dexPriceSource,
+              dexPriceUnavailableReason:
+                params.xstock.dexPriceUnavailableReason,
+            }
+          : {}),
         dexPriceUsd: params.xstock.dexPriceUsd,
         referencePriceUsd: params.xstock.referencePriceUsd,
         spreadBps: params.xstock.spreadBps,
