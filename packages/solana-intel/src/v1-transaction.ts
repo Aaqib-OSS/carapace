@@ -92,9 +92,7 @@ export function computeV1ComputeUnitLimit(
   }
   const ratioBuffered = (unitsConsumed * 13n + 9n) / 10n;
   const absoluteBuffered = unitsConsumed + 100_000n;
-  const requestedLimit = readJupiterComputeUnitLimit(
-    computeBudgetInstructions,
-  );
+  const requestedLimit = readJupiterComputeUnitLimit(computeBudgetInstructions);
   const buffered = [ratioBuffered, absoluteBuffered, requestedLimit].reduce(
     (maximum, value) => (value > maximum ? value : maximum),
     0n,

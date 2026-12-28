@@ -296,6 +296,7 @@ describe('SolanaGuardService v1 build, 2-pass sim, guard gate, and status read',
     computeBudgetFailures = [],
     failSim = 0,
     failError,
+    rpcErrorEnvelope = false,
     failLogs = [],
     failUnitsConsumed = 50_000,
     unavailable = false,
@@ -307,6 +308,7 @@ describe('SolanaGuardService v1 build, 2-pass sim, guard gate, and status read',
     computeBudgetFailures?: number[];
     failSim?: number;
     failError?: unknown;
+    rpcErrorEnvelope?: boolean;
     failLogs?: string[];
     failUnitsConsumed?: number;
     unavailable?: boolean;
@@ -373,18 +375,25 @@ describe('SolanaGuardService v1 build, 2-pass sim, guard gate, and status read',
         });
       }
       if (transactions.length === failSim) {
-        return jsonResponse({
-          result: {
-            value: {
-              err: failError ?? { InstructionError: [0, { Custom: 6001 }] },
-              logs:
-                failError === undefined
-                  ? ['custom program error: 0x1771']
-                  : failLogs,
-              unitsConsumed: failUnitsConsumed,
-            },
-          },
-        });
+        const value = {
+          err: failError ?? { InstructionError: [0, { Custom: 6001 }] },
+          logs:
+            failError === undefined
+              ? ['custom program error: 0x1771']
+              : failLogs,
+          unitsConsumed: failUnitsConsumed,
+        };
+        return jsonResponse(
+          rpcErrorEnvelope
+            ? {
+                error: {
+                  code: -32002,
+                  message: 'Simulation failed',
+                  data: value,
+                },
+              }
+            : { result: { value } },
+        );
       }
       return jsonResponse({
         result: {
@@ -639,6 +648,31 @@ describe('SolanaGuardService v1 build, 2-pass sim, guard gate, and status read',
       600_000,
     ]);
     expect(inspected[2]?.priorityFeeLamports).toBe(600_000n);
+  });
+  it('uses error.data.unitsConsumed when the RPC reports a simulation error without logs', async () => {
+    const { service, transactions } = mockBuild({
+      failSim: 2,
+      rpcErrorEnvelope: true,
+      failError: { InstructionError: [2, 'ProgramFailedToComplete'] },
+      failUnitsConsumed: 250_000,
+    });
+    const result = await service.buildSafeRouteSwap(request);
+    expect(transactions).toHaveLength(3);
+    expect(result.unsignedTransactionBase64).toBe(transactions[2]);
+    expect(result.preflight?.estimatedNetworkFeeLamports).toBe('605000');
+  });
+  it('does not grant a second CU retry after a blockhash refresh', async () => {
+    const { service, transactions } = mockBuild({
+      computeBudgetFailures: [2, 4],
+      hashFailures: [3],
+    });
+    await expect(service.buildSafeRouteSwap(request)).rejects.toMatchObject({
+      statusCode: 422,
+      pass: 'final',
+      blockhashRefreshAttempts: 1,
+      computeBudgetExceeded: true,
+    });
+    expect(transactions).toHaveLength(4);
   });
   it('fails closed when final v1 simulation reports ProgramFailedToComplete', async () => {
     const { service, transactions, refreshes } = mockBuild({

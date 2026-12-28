@@ -1758,8 +1758,7 @@ export class SolanaGuardService {
         finalizeWithComputeBudgetRetry(
           params.buildPayload.blockhashWithMetadata,
         ),
-      retryWithLifetime: (lifetime) =>
-        finalizeWithComputeBudgetRetry(lifetime),
+      retryWithLifetime: (lifetime) => finalizeWithComputeBudgetRetry(lifetime),
     });
     return {
       ...retried.value,
