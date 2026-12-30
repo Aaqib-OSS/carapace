@@ -17,58 +17,27 @@ interface UiPresetOption extends PresetItem {
   readonly shortLabel: string;
 }
 
-const PRESET_ORDER_AND_LABELS: readonly {
-  readonly id: string;
-  readonly shortLabel: string;
-}[] = [
-  { id: 'token2022-trap', shortLabel: 'Trap' },
-  { id: 'wash-pool-trap', shortLabel: 'Wash' },
-  { id: 'nvdax-xstock', shortLabel: 'xStock' },
-  { id: 'jup-usdc-safe', shortLabel: 'Safe' },
-  { id: 'no-pool', shortLabel: '' },
-];
-
 export const DEFAULT_REPLAY_MINT =
-  'CKfatsPMUf8SkiURsDXs7eK6GWb4Jsd6UDbs7twMCWxo';
+  'Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh';
 
 export function getInitialPresets(): readonly UiPresetOption[] {
-  const byId = new Map<string, PresetItem>(
-    bundle.presets.presets.map((item) => [item.id, item]),
-  );
-  const ordered: UiPresetOption[] = [];
-
-  for (const spec of PRESET_ORDER_AND_LABELS) {
-    const match = byId.get(spec.id);
-    if (match) {
-      ordered.push({
-        ...match,
-        shortLabel: spec.shortLabel,
-      });
-    }
-  }
-
-  for (const item of bundle.presets.presets) {
-    if (!ordered.some((existing) => existing.id === item.id)) {
-      ordered.push({
-        ...item,
-        shortLabel: item.label,
-      });
-    }
-  }
-
-  return ordered;
+  return bundle.presets.presets.map((preset) => ({
+    ...preset,
+    shortLabel: 'Stock',
+  }));
 }
 
 export function getReplaySnapshotByMint(
   mint: string,
 ): SolanaGuardResponse | null {
+  if (mint !== DEFAULT_REPLAY_MINT) {
+    return null;
+  }
   return bundle.responsesByMint[mint] ?? null;
 }
 
 export function getDefaultReplaySnapshot(): SolanaGuardResponse {
-  const fallback =
-    bundle.responsesByMint[DEFAULT_REPLAY_MINT] ??
-    Object.values(bundle.responsesByMint)[0];
+  const fallback = getReplaySnapshotByMint(DEFAULT_REPLAY_MINT);
   if (!fallback) {
     throw new Error('Missing replay snapshot fixtures');
   }

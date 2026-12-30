@@ -12,7 +12,7 @@ const TABS: readonly {
 }[] = [
   { id: 'mcp', label: 'MCP' },
   { id: 'curl', label: 'HTTP cURL' },
-  { id: 'json', label: 'JSON Verdict' },
+  { id: 'json', label: 'Dec 15 API replay (excerpt)' },
 ];
 
 export function AgentSetup(): ReactElement {
@@ -20,14 +20,14 @@ export function AgentSetup(): ReactElement {
     typeof window !== 'undefined'
       ? window.location.origin
       : 'https://carapace-one.vercel.app';
-  const bern = getDefaultReplaySnapshot();
+  const nvdax = getDefaultReplaySnapshot();
 
   const snippets: Readonly<Record<IntegrationTab, string>> = {
     mcp: `claude mcp add carapace --transport http ${origin}/mcp`,
     curl: `curl -sS '${origin}/api/v1/guard/solana' \\
   -H 'Content-Type: application/json' \\
   -d '${JSON.stringify({
-    mint: bern.mint,
+    mint: nvdax.mint,
     inputMint: USDC_INPUT_MINT,
     amountAtomic: '100000000',
     mode: 'live',
@@ -35,13 +35,21 @@ export function AgentSetup(): ReactElement {
   })}'`,
     json: JSON.stringify(
       {
-        symbol: bern.symbol,
-        verdict: bern.verdict,
-        riskScore: bern.riskScore,
-        reasonCodes: bern.reasonCodes,
-        roundTripLossBps: bern.telemetry.jupiterSimulation.roundTripLossBps,
-        llmCostUsd: bern.narrative.llmTelemetry.estimatedCostUsd,
-        auditHash: bern.auditHash,
+        schemaVersion: nvdax.schemaVersion,
+        dataMode: nvdax.dataMode,
+        recordedAt: nvdax.recordedAt,
+        mint: nvdax.mint,
+        symbol: nvdax.symbol,
+        verdict: nvdax.verdict,
+        riskScore: nvdax.riskScore,
+        reasonCodes: nvdax.reasonCodes,
+        telemetry: {
+          issuerVerification: nvdax.telemetry.issuerVerification,
+          xstockPeg: nvdax.telemetry.xstockPeg,
+          jupiterSimulation: nvdax.telemetry.jupiterSimulation,
+        },
+        narrative: { llmTelemetry: nvdax.narrative.llmTelemetry },
+        auditHash: nvdax.auditHash,
       },
       null,
       2,
@@ -109,10 +117,9 @@ export function AgentSetup(): ReactElement {
               VERIFIED BY HUMANS.
             </h2>
             <p className="integrate-lead">
-              Attach Carapace over Streamable HTTP MCP or call the stateless
-              REST endpoint directly before any signing request. Deterministic
-              verdicts return HTTP 200 with full source citations and zero
-              server-side custody.
+              Check tokenized stock and ETF trades through MCP or HTTP. The live
+              request checks NVDAx against USDC. The JSON excerpt shows an
+              independent recorded example.
             </p>
             <div className="discovery-list">
               <a className="discovery-link" href="/llms.txt">

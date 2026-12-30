@@ -106,6 +106,10 @@ describe('carapace web formatting and truncation', () => {
     expect(parseDecimalToAtomicString('1e5', 6)).toBeNull();
     expect(formatAtomicToDecimalString('1250000', 6)).toBe('1.25');
     expect(formatAtomicToDecimalString('1000000000', 9)).toBe('1');
+    expect(formatTradeAmountDisplay('123456789', 8, 'SPYx')).toBe(
+      '1.23456789 SPYx',
+    );
+    expect(formatTradeAmountDisplay('1', 8, 'NVDAx')).toBe('0.00000001 NVDAx');
     expect(formatTradeAmountDisplay('12345678', 6, 'JUP')).toBe(
       '12.345678 JUP',
     );
@@ -204,18 +208,36 @@ describe('verdict UI configs and attribution constants', () => {
 });
 
 describe('replay snapshots and deterministic sniper row derivation', () => {
-  it('loads all 5 deterministic replay snapshots with expected verdicts and rows', () => {
+  it('loads stock-only replay presets with expected verdicts and rows', () => {
     const presets = getInitialPresets();
-    expect(presets).toHaveLength(5);
+    expect(presets).toHaveLength(1);
+    expect(presets.map((preset) => preset.id)).toEqual(['nvdax-xstock']);
 
     const defaultSnap = getDefaultReplaySnapshot();
     expect(defaultSnap.mint).toBe(DEFAULT_REPLAY_MINT);
-    expect(defaultSnap.verdict).toBe('BLOCK_RISK');
-    expect(formatNarrativeCostBadge(defaultSnap)).toBe(ZERO_LLM_BLOCK_BADGE);
-
-    expect(resolveQueryToMint('JUP', presets)).toBe(
-      'JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN',
+    expect(defaultSnap.mint).toBe(
+      'Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh',
     );
+    expect(defaultSnap.verdict).toBe('CAUTION');
+    expect(formatNarrativeCostBadge(defaultSnap)).toBe(
+      ZERO_LLM_SHORT_CIRCUIT_BADGE,
+    );
+
+    expect(
+      getReplaySnapshotByMint('CKfatsPMUf8SkiURsDXs7eK6GWb4Jsd6UDbs7twMCWxo'),
+    ).toBeNull();
+    expect(
+      getReplaySnapshotByMint('JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN'),
+    ).toBeNull();
+    expect(
+      getReplaySnapshotByMint('52q2iL94y9pF3V4vB1B7eC4hK7uK1F2y1T1111111111'),
+    ).toBeNull();
+    expect(
+      getReplaySnapshotByMint('9NoPoo11111111111111111111111111111111111111'),
+    ).toBeNull();
+    expect(defaultSnap.symbol).toBe('NVDAx');
+
+    expect(resolveQueryToMint('JUP', presets)).toBeNull();
     expect(resolveQueryToMint('nvdax', presets)).toBe(
       'Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh',
     );
@@ -265,8 +287,14 @@ describe('replay snapshots and deterministic sniper row derivation', () => {
           },
         ],
       });
-      expect(customRows[0]?.sourceLabel).toBe('xStocks ↗');
-      expect(customRows[1]?.sourceLabel).toBe('DIA ↗');
+      expect(customRows[0]).toMatchObject({
+        code: 'EQUITY_REFERENCE_STALE',
+        status: 'FAIL',
+        sourceLabel: 'DIA ↗',
+      });
+      expect(
+        customRows.find((row) => row.code === 'EQUITY_OFF_HOURS')?.sourceLabel,
+      ).toBe('xStocks ↗');
     }
   });
 });

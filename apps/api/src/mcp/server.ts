@@ -14,12 +14,15 @@ import {
   ReplaySwapBlockedError,
   type SolanaGuardService,
   SwapFundingError,
+  UnsupportedInstrumentError,
 } from '@carapace/solana-intel';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import {
   formatGuardUpstreamDegradedPayload,
+  formatPolicyGateBlockedPayload,
   formatPreSignSimulationFailedPayload,
   formatSwapFundingErrorPayload,
+  formatUnsupportedInstrumentPayload,
 } from '../errors.js';
 
 const McpGuardInputSchema = SolanaGuardRequestSchema.extend({
@@ -58,10 +61,10 @@ export function createCarapaceMcpServer(
   server.registerTool(
     'carapace_guard_solana',
     {
-      title: 'Carapace Solana Pre-Sign Guard',
+      title: 'Carapace Guard for Solana Stocks and ETFs',
       description:
         guardToolDef?.description ??
-        'Evaluate Solana pre-sign security firewall.',
+        'Evaluate a tokenized stock or ETF trade on Solana.',
       inputSchema: McpGuardInputSchema,
       annotations: guardToolDef?.annotations ?? {
         readOnlyHint: true,
@@ -83,6 +86,14 @@ export function createCarapaceMcpServer(
           structuredContent: result as unknown as Record<string, unknown>,
         };
       } catch (error) {
+        if (error instanceof UnsupportedInstrumentError) {
+          return toJsonToolError(
+            formatUnsupportedInstrumentPayload(error) as unknown as Record<
+              string,
+              unknown
+            >,
+          );
+        }
         if (error instanceof GuardUpstreamDegradedError) {
           return toJsonToolError(formatGuardUpstreamDegradedPayload(error));
         }
@@ -104,10 +115,10 @@ export function createCarapaceMcpServer(
   server.registerTool(
     'carapace_build_safe_swap',
     {
-      title: 'Carapace Non-Custodial Safe-Route Swap Builder',
+      title: 'Carapace Safe-Route for Solana Stocks and ETFs',
       description:
         swapToolDef?.description ??
-        'Build unsigned Solana v0 or v1 Safe-Route swap or Memo v2 audit receipt.',
+        'Build unsigned Solana v0 or v1 Safe-Route swap or Memo v2 receipt for verified tokenized stocks and ETFs.',
       inputSchema: SafeRouteBuildRequestSchema,
       annotations: swapToolDef?.annotations ?? {
         readOnlyHint: false,
@@ -129,6 +140,14 @@ export function createCarapaceMcpServer(
           structuredContent: result as unknown as Record<string, unknown>,
         };
       } catch (error) {
+        if (error instanceof UnsupportedInstrumentError) {
+          return toJsonToolError(
+            formatUnsupportedInstrumentPayload(error) as unknown as Record<
+              string,
+              unknown
+            >,
+          );
+        }
         if (error instanceof GuardUpstreamDegradedError) {
           return toJsonToolError(formatGuardUpstreamDegradedPayload(error));
         }
@@ -139,14 +158,7 @@ export function createCarapaceMcpServer(
           return toJsonToolError({ error: error.code, message: error.message });
         }
         if (error instanceof PolicyGateBlockedError) {
-          return toJsonToolError({
-            error: 'POLICY_GATE_BLOCKED',
-            message: error.message,
-            verdict: error.verdict,
-            reasonCodes: [...error.reasonCodes],
-            auditHash: error.auditHash,
-            requiresCautionAck: error.requiresCautionAck,
-          });
+          return toJsonToolError(formatPolicyGateBlockedPayload(error));
         }
         if (error instanceof SwapFundingError) {
           return toJsonToolError(

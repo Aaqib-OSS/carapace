@@ -78,6 +78,8 @@ export interface SolanaRpcOptions {
   readonly rpcUrl?: string | undefined;
   readonly fallbackRpcUrl?: string | undefined;
   readonly timeoutMs?: number | undefined;
+  readonly minContextSlot?: number | undefined;
+  readonly now?: (() => number) | undefined;
 }
 
 const rawExtensionSchema = z
@@ -716,11 +718,18 @@ export function recomputeLargestAccountsExcluding(
   if (largest.degraded || excludedAddresses.size === 0) {
     return largest;
   }
-  return summarizeLargestAccounts(
+  const recomputed = summarizeLargestAccounts(
     largest.rawAccounts,
     totalSupplyAtomic,
     excludedAddresses,
   );
+  return {
+    ...recomputed,
+    ...(largest.slot !== undefined ? { slot: largest.slot } : {}),
+    ...(largest.observedAt !== undefined
+      ? { observedAt: largest.observedAt }
+      : {}),
+  };
 }
 
 export function parseLargestAccountsRaw(
@@ -851,6 +860,85 @@ export async function callRpcWithFallback(
   return body;
 }
 
+function buildAccountInfoParams(
+  pubkey: string,
+  minContextSlot?: number,
+): readonly unknown[] {
+  if (minContextSlot !== undefined && minContextSlot > 0) {
+    return [
+      pubkey,
+      { encoding: 'jsonParsed', commitment: 'confirmed', minContextSlot },
+    ];
+  }
+  return [pubkey, { encoding: 'jsonParsed', commitment: 'confirmed' }];
+}
+
+function extractRpcContextSlot(raw: unknown): number | null {
+  if (typeof raw !== 'object' || raw === null) {
+    return null;
+  }
+  const record = raw as {
+    readonly error?: unknown;
+    readonly result?: { readonly context?: { readonly slot?: unknown } };
+  };
+  if (record.error !== undefined) {
+    return null;
+  }
+  const slot = record.result?.context?.slot;
+  return typeof slot === 'number' && Number.isInteger(slot) && slot >= 0
+    ? slot
+    : null;
+}
+
+async function fetchAccountInfoRaw(
+  pubkey: string,
+  options: SolanaRpcOptions,
+): Promise<unknown> {
+  const minSlot = options.minContextSlot;
+  const params = buildAccountInfoParams(pubkey, minSlot);
+  if (minSlot === undefined || minSlot <= 0) {
+    return callRpcWithFallback('getAccountInfo', params, options);
+  }
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const primaryUrl = options.rpcUrl?.trim() || DEFAULT_SOLANA_RPC_URL;
+  const primary = await callJsonRpc(
+    primaryUrl,
+    'getAccountInfo',
+    params,
+    timeoutMs,
+  );
+  const primarySlot =
+    primary.ok && primary.body !== null
+      ? extractRpcContextSlot(primary.body)
+      : null;
+  if (primarySlot !== null && primarySlot >= minSlot) {
+    return primary.body;
+  }
+  const fallbackUrl = options.fallbackRpcUrl?.trim();
+  if (fallbackUrl && fallbackUrl !== primaryUrl) {
+    const fallback = await callJsonRpc(
+      fallbackUrl,
+      'getAccountInfo',
+      params,
+      timeoutMs,
+    );
+    const fallbackSlot =
+      fallback.ok && fallback.body !== null
+        ? extractRpcContextSlot(fallback.body)
+        : null;
+    if (fallbackSlot !== null && fallbackSlot >= minSlot) {
+      return fallback.body;
+    }
+    if (
+      fallbackSlot !== null &&
+      (primarySlot === null || fallbackSlot > primarySlot)
+    ) {
+      return fallback.body;
+    }
+  }
+  return primary.body;
+}
+
 export type HolderSample = { raw: unknown; observedAt: string };
 export async function fetchSolanaMintTelemetry(
   mint: string,
@@ -861,11 +949,7 @@ export async function fetchSolanaMintTelemetry(
   readonly largestAccounts: ParsedLargestAccounts;
 }> {
   if (mint === WSOL_MINT) {
-    const mintRaw = await callRpcWithFallback(
-      'getAccountInfo',
-      [mint, { encoding: 'jsonParsed', commitment: 'confirmed' }],
-      options,
-    ).catch(() => null);
+    const mintRaw = await fetchAccountInfoRaw(mint, options).catch(() => null);
     return {
       mintAccount: parseMintAccountRaw(mint, mintRaw),
       largestAccounts: {
@@ -879,20 +963,17 @@ export async function fetchSolanaMintTelemetry(
     };
   }
 
+  const now = options.now ?? Date.now;
   const load = async () => ({
     raw: await callRpcWithFallback(
       'getTokenLargestAccounts',
       [mint, { commitment: 'confirmed' }],
       options,
     ),
-    observedAt: new Date().toISOString(),
+    observedAt: new Date(now()).toISOString(),
   });
   const [accountSettled, largestSettled] = await Promise.allSettled([
-    callRpcWithFallback(
-      'getAccountInfo',
-      [mint, { encoding: 'jsonParsed', commitment: 'confirmed' }],
-      options,
-    ),
+    fetchAccountInfoRaw(mint, options),
     cache
       ? cache
           .getOrLoad(mint, load, {
@@ -916,19 +997,19 @@ export async function fetchSolanaMintTelemetry(
     mintAccount.supplyBigInt > 0n ? mintAccount.supplyBigInt : null,
   );
 
-  const slot =
-    z
-      .object({ result: z.object({ context: z.object({ slot: z.number() }) }) })
-      .safeParse(largestRaw).data?.result.context.slot ?? null;
+  const slot = largestAccounts.degraded
+    ? null
+    : extractRpcContextSlot(largestRaw);
+  const observedAt =
+    !largestAccounts.degraded && largestSettled.status === 'fulfilled'
+      ? largestSettled.value.observedAt
+      : null;
   return {
     mintAccount,
     largestAccounts: {
       ...largestAccounts,
       slot,
-      observedAt:
-        largestSettled.status === 'fulfilled'
-          ? largestSettled.value.observedAt
-          : null,
+      observedAt,
     },
   };
 }
@@ -1317,11 +1398,7 @@ export async function fetchMintDecimalsAndSymbol(
   readonly scaledUiAmountConfig: ParsedScaledUiAmountConfig | null;
   readonly metadataUri: string | null;
 }> {
-  const raw = await callRpcWithFallback(
-    'getAccountInfo',
-    [mint, { encoding: 'jsonParsed', commitment: 'confirmed' }],
-    options,
-  );
+  const raw = await fetchAccountInfoRaw(mint, options);
   const parsed = parseMintAccountRaw(mint, raw);
   if (!parsed.exists || !parsed.isMint || parsed.degraded) {
     return {
@@ -1348,6 +1425,19 @@ export async function fetchMintDecimalsAndSymbol(
     scaledUiAmountConfig: parsed.scaledUiAmountConfig,
     metadataUri: parsed.metadataUri,
   };
+}
+
+/**
+ * Fetches and parses a Solana mint account via `getAccountInfo(jsonParsed)`,
+ * preserving `degraded: true` on RPC/parse errors versus `exists: false` or
+ * `isMint: false` on confirmed account reads.
+ */
+export async function fetchParsedMintAccount(
+  mint: string,
+  rpcOptions: SolanaRpcOptions = {},
+): Promise<ParsedSolanaMintAccount> {
+  const raw = await fetchAccountInfoRaw(mint, rpcOptions).catch(() => null);
+  return parseMintAccountRaw(mint, raw);
 }
 
 const BROADCAST_TIMEOUT_MS = 4_500;
@@ -1500,6 +1590,12 @@ function hasRpcError(body: unknown): boolean {
   );
 }
 
+/**
+ * Pass-through RPC relay only. Submits pre-signed transaction bytes via
+ * JSON-RPC `sendTransaction` without independently verifying transaction
+ * provenance, mints, or instructions; must not be treated or advertised as a
+ * stocks-only transaction verification service.
+ */
 export async function broadcastSignedTransaction(
   params: BroadcastSignedTransactionParams,
 ): Promise<string> {

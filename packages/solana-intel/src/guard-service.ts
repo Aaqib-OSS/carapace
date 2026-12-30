@@ -64,7 +64,17 @@ import {
   fetchCoinGeckoTokenBundle,
   parseCoinGeckoRawBundle,
 } from './coingecko-client.js';
-import { discoverStocks, inventory, lookupStock } from './inventory.js';
+import { equitySpreadSignalDirection } from './equity-spread.js';
+import {
+  type EligibleTradePair,
+  type IssuerMembershipCheck,
+  type SecurityIdentityFailure,
+  UnsupportedInstrumentError,
+  assertGuardResponseVerifiedIdentity,
+  evaluateInstrumentEligibility,
+  resolveTradePairShape,
+} from './instrument-eligibility.js';
+import { discoverStocks, inventory, lookupStockDetailed } from './inventory.js';
 import {
   JUPITER_MAX_BYTES_RETRY,
   type JupiterBuildPayload,
@@ -92,7 +102,9 @@ import {
   CANONICAL_RWA_REGISTRY,
   OFFLINE_RWA_SEED_MINTS,
   PINNED_SETTLEMENT_MINTS,
+  REGULATED_RWA_ISSUERS,
   USDT_MINT,
+  XSTOCKS_ISSUER_ID,
   resolveRegulatedIssuer,
   verifyIssuerRoles,
 } from './rwa-registry.js';
@@ -109,6 +121,7 @@ import {
   fetchMinimumBalanceForRentExemption,
   fetchMintDecimalsAndSymbol,
   fetchMintProgramAndExtensions,
+  fetchParsedMintAccount,
   fetchSolanaMintTelemetry,
   fetchWalletSwapPreflightAccounts,
   getLatestBlockhash,
@@ -119,6 +132,7 @@ import {
   sanitizeSimulationRawError,
   simulateUnsignedTransaction,
 } from './solana-rpc.js';
+import { validateFinalSwapBuildTerms } from './swap-terms.js';
 import {
   DEFAULT_MAX_COMPUTE_UNIT_PRICE_MICRO_LAMPORTS,
   V1_MAX_COMPUTE_UNIT_LIMIT,
@@ -132,20 +146,26 @@ import {
   DEFAULT_EQUITY_REF_TIMEOUT_MS,
   type DiaAssetGroup,
   type DiaQuotationSnapshot,
+  type EquityExecutionEvidence,
   type EvaluatedXStockEquity,
+  MAX_EQUITY_REFERENCE_AGE_SECONDS,
   type RateLimitBreaker,
   XSTOCKS_PUBLIC_API_BASE_URL,
   type XStockAssetSnapshot,
   type XStockDetectionResult,
   type XStockIssuerQuote,
   type XStockSystemStatus,
+  deriveUsEquityCalendarSession,
   detectXStock,
   evaluateXStockEquitySnapshot,
   fetchXStockEquityPeg,
+  reconfirmXStockIssuerStatus,
 } from './xstock-equity.js';
 
 export const LIVE_GUARD_TTL_MS = 45_000;
 const LIVE_GUARD_SWR_MS = 45_000;
+const LIVE_GUARD_MAX_LIFETIME_MS = LIVE_GUARD_TTL_MS + LIVE_GUARD_SWR_MS;
+const MAX_MINT_INVALIDATION_RECORDS = 512;
 const ATA_CACHE_TTL_MS = 600_000;
 const ATA_CACHE_SWR_MS = 300_000;
 const RENT_CACHE_TTL_MS = 600_000;
@@ -535,8 +555,119 @@ export function getCriticalUpstreamDegradedCodes(
   return reasonCodes.filter((code) => CRITICAL_UPSTREAM_DEGRADED_SET.has(code));
 }
 
+function requireEligibleTradePair(
+  inputMint: string,
+  mint: string,
+): EligibleTradePair {
+  const pair = resolveTradePairShape(inputMint, mint);
+  if (!pair.eligibleShape) {
+    throw new UnsupportedInstrumentError({
+      reasonCode: pair.reasonCode,
+      message: pair.message,
+      inputMint: pair.inputMint,
+      mint: pair.mint,
+    });
+  }
+  return pair;
+}
+
+function throwUnsupportedInstrument(
+  pair: EligibleTradePair,
+  message: string,
+): never {
+  throw new UnsupportedInstrumentError({
+    reasonCode: 'UNSUPPORTED_INSTRUMENT',
+    message,
+    inputMint: pair.inputMint,
+    mint: pair.mint,
+    tradeDirection: pair.direction,
+    securityMint: pair.securityMint,
+    settlementMint: pair.settlementMint,
+  });
+}
+
+function throwIssuerVerificationUnavailable(
+  degradedReasonCodes: readonly string[],
+  message: string,
+): never {
+  const codes = [...degradedReasonCodes];
+  throw new GuardUpstreamDegradedError({
+    message,
+    degradedReasonCodes: codes,
+    reasonCodes: codes,
+  });
+}
+
+function assertGuardResponseAllowedForInspection(
+  pair: EligibleTradePair,
+  guard: SolanaGuardResponse,
+): void {
+  const hasIdentityFailure =
+    guard.reasonCodes.includes('UNVERIFIED_INSTRUMENT_IDENTITY') ||
+    guard.reasonCodes.includes('ISSUER_AUTHORITY_MISMATCH');
+  if (hasIdentityFailure) {
+    return;
+  }
+  const isSecurityUnavailable =
+    pair.direction === 'BUY'
+      ? guard.telemetry.issuerVerification?.status === 'UNAVAILABLE'
+      : guard.telemetry.heldToken?.mint === pair.securityMint &&
+        guard.telemetry.heldToken.issuerStatus === 'UNAVAILABLE';
+  if (isSecurityUnavailable) {
+    throwIssuerVerificationUnavailable(
+      ['ISSUER_VERIFICATION_UNAVAILABLE'],
+      pair.direction === 'BUY'
+        ? 'Issuer identity verification is temporarily unavailable for the target tokenized stock/ETF.'
+        : 'Issuer identity verification is temporarily unavailable for the held tokenized stock/ETF.',
+    );
+  }
+  const isSecurityVerified =
+    pair.direction === 'BUY'
+      ? guard.telemetry.issuerVerification?.issuer === XSTOCKS_ISSUER_ID &&
+        guard.telemetry.issuerVerification?.status === 'VERIFIED'
+      : guard.telemetry.heldToken?.mint === pair.securityMint &&
+        guard.telemetry.heldToken.issuerStatus === 'VERIFIED';
+  if (!isSecurityVerified || !guard.telemetry.xstockPeg.isXStock) {
+    throwUnsupportedInstrument(
+      pair,
+      'Token is not a verified tokenized stock/ETF eligible for Carapace evaluation.',
+    );
+  }
+}
+
+function inputMintMetaFromAccount(
+  mint: string,
+  account: ParsedSolanaMintAccount,
+): InputMintMetadata {
+  const canonicalSymbol = CANONICAL_RWA_REGISTRY[mint]?.symbol ?? null;
+  const metadataExt = account.token2022Extensions.find(
+    (ext) => ext.type === 'tokenMetadata',
+  );
+  const rawSymbol = metadataExt?.details.symbol;
+  const parsedSymbol =
+    typeof rawSymbol === 'string' && rawSymbol.trim().length > 0
+      ? rawSymbol.trim()
+      : null;
+  const validMint = account.exists && account.isMint && !account.degraded;
+  return {
+    account,
+    symbol: canonicalSymbol ?? displaySymbol(mint) ?? parsedSymbol,
+    decimals: validMint ? account.decimals : null,
+    tokenProgram: validMint ? account.tokenProgram : 'unknown',
+    scaledUiAmountConfig: account.scaledUiAmountConfig,
+    metadataUri: account.metadataUri,
+  };
+}
+
 function shouldCacheLiveGuardEntry(entry: InternalGuardEntry): boolean {
   const { telemetry, reasonCodes } = entry.response;
+  if (
+    reasonCodes.includes('ISSUER_VERIFICATION_UNAVAILABLE') ||
+    telemetry.issuerVerification?.status === 'UNAVAILABLE' ||
+    telemetry.heldToken?.issuerStatus === 'UNAVAILABLE'
+  ) {
+    return false;
+  }
   return (
     !hasTransientUpstreamDegradation(
       reasonCodes.filter(
@@ -638,9 +769,190 @@ export interface GuardServiceConfig {
   readonly now?: (() => number) | undefined;
 }
 
+type MintInvalidationKind =
+  | 'ISSUER_AUTHORITY_MISMATCH'
+  | 'UNVERIFIED_INSTRUMENT_IDENTITY'
+  | 'UNSUPPORTED_INSTRUMENT'
+  | 'ISSUER_VERIFICATION_UNAVAILABLE';
+
+interface MintInvalidationRecord {
+  readonly seq: number;
+  readonly kind: MintInvalidationKind;
+  readonly message: string;
+  readonly retireAfterMs: number;
+  readonly minContextSlot: number | null;
+}
+
 interface InternalGuardEntry {
   readonly response: SolanaGuardResponse;
   readonly slot: number;
+  readonly securityAccountSlot?: number | null | undefined;
+  readonly inputMintMeta?: InputMintMetadata | undefined;
+  readonly evaluationSeq?: number | undefined;
+  readonly invalidatedDuringLoad?: boolean | undefined;
+  readonly haltSeq?: number | undefined;
+  readonly haltedDuringLoad?: boolean | undefined;
+  readonly equityEvidence?: EquityExecutionEvidence | undefined;
+  readonly xstockSymbol?: string | null | undefined;
+  readonly settlementUsdPrice1e8?: bigint | null | undefined;
+  readonly securityDecimals?: number | null | undefined;
+  readonly settlementDecimals?: number | null | undefined;
+}
+
+function isConfirmedHaltedGuard(
+  guard: SolanaGuardResponse,
+  equityEvidence?: EquityExecutionEvidence,
+): boolean {
+  if (equityEvidence?.confirmedHalted === true) {
+    return true;
+  }
+  return guard.flags.some(
+    (flag) => flag.code === 'EQUITY_MARKET_CLOSED' && flag.severity === 'HIGH',
+  );
+}
+
+function isDiaReferenceCurrent(
+  entry: InternalGuardEntry,
+  nowMs: number,
+): boolean {
+  const peg = entry.response.telemetry.xstockPeg;
+  if (peg.referenceSource !== 'DIA_LUMINA') {
+    return true;
+  }
+  const ev = entry.equityEvidence;
+  if (ev?.referenceStaleFlag === true) {
+    return false;
+  }
+  const rawPublishedAtMs =
+    ev?.referencePublishedAtMs ??
+    (peg.referencePublishedAt
+      ? Date.parse(peg.referencePublishedAt)
+      : Number.NaN);
+  if (
+    typeof rawPublishedAtMs !== 'number' ||
+    !Number.isFinite(rawPublishedAtMs) ||
+    rawPublishedAtMs <= 0 ||
+    rawPublishedAtMs > nowMs
+  ) {
+    return false;
+  }
+  if (
+    Math.floor((nowMs - rawPublishedAtMs) / 1000) >
+    MAX_EQUITY_REFERENCE_AGE_SECONDS
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function isGuardEntryEvidenceCurrentForBuild(
+  entry: InternalGuardEntry,
+  nowMs: number,
+): boolean {
+  if (!entry.response.telemetry.xstockPeg.isXStock) {
+    return true;
+  }
+  if (!isDiaReferenceCurrent(entry, nowMs)) {
+    return false;
+  }
+  const evaluatedAtMs = Date.parse(entry.response.evaluatedAt);
+  const nextSessionChangeAtMs =
+    entry.equityEvidence?.nextSessionChangeAtMs ?? null;
+  if (
+    nextSessionChangeAtMs !== null &&
+    Number.isFinite(evaluatedAtMs) &&
+    evaluatedAtMs < nextSessionChangeAtMs &&
+    nowMs >= nextSessionChangeAtMs
+  ) {
+    return false;
+  }
+  if (Number.isFinite(evaluatedAtMs)) {
+    const prevCalendar = deriveUsEquityCalendarSession(
+      Math.floor(evaluatedAtMs / 1000),
+    );
+    const nowCalendar = deriveUsEquityCalendarSession(Math.floor(nowMs / 1000));
+    if (prevCalendar.marketSession !== nowCalendar.marketSession) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isSameOrOlderSlot(
+  candidateSlot: number | null | undefined,
+  rejectedSlot: number | null | undefined,
+): boolean {
+  if (candidateSlot === null || candidateSlot === undefined) {
+    return true;
+  }
+  if (rejectedSlot === null || rejectedSlot === undefined) {
+    return false;
+  }
+  return candidateSlot <= rejectedSlot;
+}
+
+function selectEffectiveBuyMintAccount(
+  pair: EligibleTradePair,
+  coldPrecheck: {
+    readonly securityAccount: ParsedSolanaMintAccount;
+    readonly securityIdentityFailure: SecurityIdentityFailure | undefined;
+  } | null,
+  secondSolanaMint: ParsedSolanaMintAccount,
+): ParsedSolanaMintAccount {
+  if (
+    pair.direction === 'BUY' &&
+    coldPrecheck?.securityIdentityFailure !== undefined &&
+    isSameOrOlderSlot(secondSolanaMint.slot, coldPrecheck.securityAccount.slot)
+  ) {
+    return coldPrecheck.securityAccount;
+  }
+  return secondSolanaMint;
+}
+
+function resolveSettlementUsdPrice1e8(
+  pair: EligibleTradePair,
+  targetCg: ParsedCoinGeckoTelemetry,
+  inputCg: ParsedCoinGeckoTelemetry | null,
+): bigint | null {
+  if (pair.settlementMint === USDC_MINT) {
+    return SCALE_1E8;
+  }
+  const cg = pair.direction === 'SELL' ? targetCg : inputCg;
+  if (!cg || cg.degraded || cg.priceUsd1e8 === null || cg.priceUsd1e8 <= 0n) {
+    return null;
+  }
+  return cg.priceUsd1e8;
+}
+
+function resolveTradeDecimals(
+  pair: EligibleTradePair,
+  solanaMint: ParsedSolanaMintAccount,
+  inputMintMeta: InputMintMetadata,
+): {
+  readonly securityDecimals: number | null;
+  readonly settlementDecimals: number | null;
+} {
+  const targetDecimals =
+    solanaMint.isMint && !solanaMint.degraded
+      ? solanaMint.decimals
+      : (KNOWN_INPUT_MINT_META[pair.mint]?.decimals ?? null);
+  const inputDecimals = inputMintMeta.decimals;
+  return pair.direction === 'BUY'
+    ? { securityDecimals: targetDecimals, settlementDecimals: inputDecimals }
+    : { securityDecimals: inputDecimals, settlementDecimals: targetDecimals };
+}
+
+function maxContextSlot(
+  a: number | null | undefined,
+  b: number | null | undefined,
+): number | null {
+  const validA =
+    typeof a === 'number' && Number.isInteger(a) && a >= 0 ? a : null;
+  const validB =
+    typeof b === 'number' && Number.isInteger(b) && b >= 0 ? b : null;
+  if (validA === null) return validB;
+  if (validB === null) return validA;
+  return Math.max(validA, validB);
 }
 
 function resolveDataMode(
@@ -801,7 +1113,7 @@ function buildSignalCards(params: {
       metric: 'xstock_peg_spread_bps',
       value: params.xstock.spreadBps,
       unit: 'bps',
-      direction: Math.abs(params.xstock.spreadBps) > 150 ? 'warn' : 'safe',
+      direction: equitySpreadSignalDirection(params.xstock.spreadBps),
       confidence: 0.95,
       sourceUrl:
         params.xstock.referenceSourceUrl ?? XSTOCKS_PUBLIC_API_BASE_URL,
@@ -979,6 +1291,12 @@ type GuardInputs = {
   readonly inputMintMeta: InputMintMetadata;
   readonly partial?: boolean;
   readonly listedRwaMints?: ReadonlySet<string> | undefined;
+  readonly securityIdentityFailure?: SecurityIdentityFailure | undefined;
+  readonly securityAccountSlot?: number | null | undefined;
+  readonly xstockSymbol?: string | null | undefined;
+  readonly settlementUsdPrice1e8?: bigint | null | undefined;
+  readonly securityDecimals?: number | null | undefined;
+  readonly settlementDecimals?: number | null | undefined;
 };
 function heldEvidence(
   params: GuardInputs,
@@ -997,15 +1315,16 @@ function heldEvidence(
           heldToken: {
             mint: params.request.inputMint,
             symbol: params.inputMintMeta.symbol,
-            issuerStatus: !held
-              ? 'UNAVAILABLE'
-              : !heldIssuer
-                ? params.partial
-                  ? 'UNAVAILABLE'
-                  : 'UNLISTED'
-                : verifyIssuerRoles(heldIssuer, held)
-                  ? 'VERIFIED'
-                  : 'REJECTED',
+            issuerStatus:
+              !held || held.degraded
+                ? 'UNAVAILABLE'
+                : !heldIssuer
+                  ? params.partial
+                    ? 'UNAVAILABLE'
+                    : 'UNLISTED'
+                  : verifyIssuerRoles(heldIssuer, held, replay)
+                    ? 'VERIFIED'
+                    : 'REJECTED',
             mintAuthorityActive: held?.mintAuthorityActive ?? false,
             freezeAuthorityActive: held?.freezeAuthorityActive ?? false,
             extensions: [...(held?.token2022Extensions ?? [])],
@@ -1061,7 +1380,7 @@ function issuerEvidence(
   };
 }
 export class SolanaGuardService {
-  private readonly holders = new SwrCache<HolderSample>({ maxEntries: 512 });
+  private readonly holders: SwrCache<HolderSample>;
 
   private readonly stocks = new SwrCache<{
     items: { mint: string; symbol: string; aliases: string[] }[];
@@ -1114,33 +1433,35 @@ export class SolanaGuardService {
     );
     return { ...result.value, stale: result.status === 'HIT_STALE' };
   }
-  private async guardIssuers(
-    request: SolanaGuardRequest,
-    target: ParsedSolanaMintAccount,
-    input: InputMintMetadata,
+  private async resolveSecurityMembership(
+    securityMint: string,
+    metadataUri: string | null,
     timeoutMs: number,
-  ) {
+  ): Promise<IssuerMembershipCheck> {
+    const pinned = OFFLINE_RWA_SEED_MINTS[securityMint];
+    if (pinned) {
+      return {
+        status: 'LISTED',
+        entry: {
+          mint: pinned.mint,
+          symbol: pinned.symbol,
+          underlyingTicker: pinned.underlyingTicker,
+        },
+        source: 'XSTOCKS_V2',
+      };
+    }
     const cached = this.issuerCache.get('issuer');
-    if (cached) return cached;
-    const mints = new Map<string, IssuerListedMint>();
-    let partial = false;
-    const check = async (mint: string, uri: string | null) => {
-      const pinned = OFFLINE_RWA_SEED_MINTS[mint];
-      if (pinned) {
-        mints.set(mint, pinned);
-        return;
+    if (cached) {
+      const listed = cached.mints.get(securityMint);
+      if (listed) {
+        return { status: 'LISTED', entry: listed, source: 'XSTOCKS_V2' };
       }
-      const stock = await lookupStock(mint, uri, timeoutMs);
-      if (stock) mints.set(mint, stock);
-      if (stock === null) partial = true;
-    };
-    await Promise.all([
-      check(request.mint, target.metadataUri),
-      request.inputMint === request.mint
-        ? undefined
-        : check(request.inputMint, input.metadataUri),
-    ]);
-    return { mints, partial };
+      if (cached.traversalComplete && cached.rejectedRows.length === 0) {
+        return { status: 'UNLISTED' };
+      }
+      return lookupStockDetailed(securityMint, metadataUri, timeoutMs);
+    }
+    return lookupStockDetailed(securityMint, metadataUri, timeoutMs);
   }
   private discovery() {
     return this.issuerCache.getOrLoad('issuer', discoverStocks, {
@@ -1193,10 +1514,24 @@ export class SolanaGuardService {
   private readonly xstockPriceCache: SwrCache<XStockIssuerQuote | null>;
   private readonly diaBreaker: RateLimitBreaker = { blockedUntilMs: 0 };
   private readonly xstocksBreaker: RateLimitBreaker = { blockedUntilMs: 0 };
+  private readonly securityMintInvalidations = new Map<
+    string,
+    MintInvalidationRecord
+  >();
+  private readonly securityMintHalts = new Map<
+    string,
+    { readonly seq: number; readonly retireAfterMs: number }
+  >();
+  private readonly activeMintRefs = new Map<string, number>();
+  private nextInvalidationSeq = 0;
+  private nextHaltSeq = 0;
+  private globalInvalidationFloorSeq = 0;
+  private globalHaltFloorSeq = 0;
 
   constructor(config: GuardServiceConfig = {}) {
     this.config = config;
     const now = config.now ?? (() => Date.now());
+    this.holders = new SwrCache<HolderSample>({ maxEntries: 512, now });
     this.guardCache = new SwrCache<InternalGuardEntry>({
       maxEntries: 512,
       now,
@@ -1248,6 +1583,7 @@ export class SolanaGuardService {
     const inputMintDefaulted =
       options.inputMintDefaulted ?? rawRequest.inputMint === undefined;
     const request = SolanaGuardRequestSchema.parse(rawRequest);
+    const pair = requireEligibleTradePair(request.inputMint, request.mint);
     const effectiveMode: 'live' | 'replay' =
       request.mode === 'replay' || this.config.coingeckoMode === 'replay'
         ? 'replay'
@@ -1258,9 +1594,11 @@ export class SolanaGuardService {
     if (effectiveMode === 'replay') {
       const cached = this.guardCache.get(cacheKey);
       if (cached) {
+        assertGuardResponseAllowedForInspection(pair, cached.response);
         return withInputMintDefaulted(cached.response, inputMintDefaulted);
       }
-      const loaded = await this.evaluateReplaySnapshot(request);
+      const loaded = await this.evaluateReplaySnapshot(request, pair);
+      assertGuardResponseAllowedForInspection(pair, loaded.response);
       this.guardCache.set(
         cacheKey,
         loaded,
@@ -1270,17 +1608,591 @@ export class SolanaGuardService {
       return withInputMintDefaulted(loaded.response, inputMintDefaulted);
     }
 
-    const result = await this.guardCache.getOrLoad(
-      cacheKey,
-      () => this.evaluateLiveGuard(request),
-      {
-        ttlMs: LIVE_GUARD_TTL_MS,
-        swrMs: LIVE_GUARD_SWR_MS,
-        shouldCache: shouldCacheLiveGuardEntry,
-      },
+    const loader = () => this.loadLiveGuardWithInvalidation(request, pair);
+    this.acquireMintRef(pair.securityMint);
+    try {
+      const entry = await this.resolveLiveGuardEntry({
+        cacheKey,
+        pair,
+        loader,
+        forBuild: false,
+      });
+      assertGuardResponseAllowedForInspection(pair, entry.response);
+      assertNoCriticalUpstreamDegradation(entry.response);
+      return withInputMintDefaulted(entry.response, inputMintDefaulted);
+    } finally {
+      this.releaseMintRef(pair.securityMint);
+    }
+  }
+
+  private nowMs(): number {
+    return (this.config.now ?? (() => Date.now()))();
+  }
+
+  private acquireMintRef(securityMint: string): void {
+    this.activeMintRefs.set(
+      securityMint,
+      (this.activeMintRefs.get(securityMint) ?? 0) + 1,
     );
-    assertNoCriticalUpstreamDegradation(result.value.response);
-    return withInputMintDefaulted(result.value.response, inputMintDefaulted);
+  }
+
+  private releaseMintRef(securityMint: string): void {
+    const remaining = (this.activeMintRefs.get(securityMint) ?? 0) - 1;
+    if (remaining <= 0) {
+      this.activeMintRefs.delete(securityMint);
+    } else {
+      this.activeMintRefs.set(securityMint, remaining);
+    }
+    this.pruneRetiredInvalidations(this.nowMs());
+  }
+
+  private pruneRetiredInvalidations(nowMs: number): void {
+    for (const [mint, record] of this.securityMintInvalidations) {
+      if (nowMs > record.retireAfterMs && !this.activeMintRefs.has(mint)) {
+        this.securityMintInvalidations.delete(mint);
+      }
+    }
+    for (const [mint, record] of this.securityMintHalts) {
+      if (nowMs > record.retireAfterMs && !this.activeMintRefs.has(mint)) {
+        this.securityMintHalts.delete(mint);
+      }
+    }
+  }
+
+  private recordSecurityMintHalt(securityMint: string): number {
+    const nowMs = this.nowMs();
+    this.pruneRetiredInvalidations(nowMs);
+    const seq = ++this.nextHaltSeq;
+    this.securityMintHalts.delete(securityMint);
+    this.securityMintHalts.set(securityMint, {
+      seq,
+      retireAfterMs: nowMs + LIVE_GUARD_MAX_LIFETIME_MS,
+    });
+    while (this.securityMintHalts.size > MAX_MINT_INVALIDATION_RECORDS) {
+      let evictKey: string | undefined;
+      for (const mint of this.securityMintHalts.keys()) {
+        if (!this.activeMintRefs.has(mint)) {
+          evictKey = mint;
+          break;
+        }
+      }
+      const key = evictKey ?? this.securityMintHalts.keys().next().value;
+      if (key === undefined) break;
+      const evicted = this.securityMintHalts.get(key);
+      this.securityMintHalts.delete(key);
+      if (evicted !== undefined) {
+        this.globalHaltFloorSeq = Math.max(
+          this.globalHaltFloorSeq,
+          evicted.seq,
+        );
+      }
+    }
+    return seq;
+  }
+
+  private isEntryHaltedSinceStart(
+    securityMint: string,
+    entry: InternalGuardEntry,
+  ): boolean {
+    if (entry.haltedDuringLoad === true) {
+      return true;
+    }
+    const record = this.securityMintHalts.get(securityMint);
+    const effectiveHaltFloor = Math.max(
+      this.globalHaltFloorSeq,
+      record?.seq ?? 0,
+    );
+    return effectiveHaltFloor > 0 && (entry.haltSeq ?? 0) < effectiveHaltFloor;
+  }
+
+  private async reconfirmIssuerStatusForBuild(
+    entry: InternalGuardEntry,
+    pair: EligibleTradePair,
+  ): Promise<boolean> {
+    if (
+      !entry.response.telemetry.xstockPeg.isXStock ||
+      !entry.xstockSymbol ||
+      entry.xstockSymbol.trim().length === 0
+    ) {
+      return true;
+    }
+    const nowMs = this.nowMs();
+    const timeoutMs = Math.min(
+      this.config.equityRefTimeoutMs ?? DEFAULT_EQUITY_REF_TIMEOUT_MS,
+      this.config.collectorTimeoutMs ?? DEFAULT_COLLECTOR_TIMEOUT_MS,
+    );
+    const fresh = await reconfirmXStockIssuerStatus({
+      xstockSymbol: entry.xstockSymbol,
+      timeoutMs,
+      now: this.config.now,
+      nowUnixSeconds: Math.floor(nowMs / 1000),
+      xstockAssetCache: this.xstockAssetCache,
+      xstockStatusCache: this.xstockStatusCache,
+      xstocksBreaker: this.xstocksBreaker,
+    }).catch(() => null);
+    if (!fresh) {
+      return false;
+    }
+    if (fresh.confirmedHalted) {
+      this.recordSecurityMintHalt(pair.securityMint);
+      return false;
+    }
+    const ev = entry.equityEvidence;
+    if (!ev) {
+      return false;
+    }
+    const expectedSession = ev.hasAuthoritativeSession
+      ? ev.issuerSession
+      : null;
+    const freshSession = fresh.asset?.hasAuthoritativeSession
+      ? fresh.asset.marketSession
+      : null;
+    return (
+      fresh.tradingStatus === ev.tradingStatus &&
+      freshSession === expectedSession &&
+      fresh.openNow === ev.issuerOpenNow
+    );
+  }
+
+  private async shouldRefreshSwapBeforeReturn(params: {
+    readonly pair: EligibleTradePair;
+    readonly guardEntry: InternalGuardEntry;
+    readonly builtAtMs: number;
+    readonly finalNowMs: number;
+  }): Promise<boolean> {
+    if (
+      this.isEntryHaltedSinceStart(params.pair.securityMint, params.guardEntry)
+    ) {
+      return true;
+    }
+    if (
+      params.guardEntry.response.verdict !== 'WAIT_STALE_NAV' &&
+      !isGuardEntryEvidenceCurrentForBuild(params.guardEntry, params.finalNowMs)
+    ) {
+      return true;
+    }
+    if (params.finalNowMs > params.builtAtMs) {
+      return !(await this.reconfirmIssuerStatusForBuild(
+        params.guardEntry,
+        params.pair,
+      ));
+    }
+    return false;
+  }
+
+  private selectInvalidationEvictionKey(): string | undefined {
+    let firstIdleKey: string | undefined;
+    for (const [mint, record] of this.securityMintInvalidations) {
+      if (this.activeMintRefs.has(mint)) {
+        continue;
+      }
+      if (record.minContextSlot === null) {
+        return mint;
+      }
+      if (firstIdleKey === undefined) {
+        firstIdleKey = mint;
+      }
+    }
+    return firstIdleKey ?? this.securityMintInvalidations.keys().next().value;
+  }
+
+  private enforceInvalidationCapacity(): void {
+    while (
+      this.securityMintInvalidations.size > MAX_MINT_INVALIDATION_RECORDS
+    ) {
+      const evictKey = this.selectInvalidationEvictionKey();
+      if (evictKey === undefined) {
+        break;
+      }
+      const evicted = this.securityMintInvalidations.get(evictKey);
+      this.securityMintInvalidations.delete(evictKey);
+      if (evicted !== undefined) {
+        this.globalInvalidationFloorSeq = Math.max(
+          this.globalInvalidationFloorSeq,
+          evicted.seq,
+        );
+      }
+    }
+  }
+
+  private getMinContextSlotForSecurityMint(
+    securityMint: string,
+  ): number | undefined {
+    return (
+      this.securityMintInvalidations.get(securityMint)?.minContextSlot ??
+      undefined
+    );
+  }
+
+  private assertSecurityAccountFreshForMint(
+    securityMint: string,
+    account: ParsedSolanaMintAccount | undefined,
+    minSlot: number | undefined = this.getMinContextSlotForSecurityMint(
+      securityMint,
+    ),
+  ): void {
+    if (minSlot === undefined || !account || account.degraded) {
+      return;
+    }
+    if (account.slot === null || account.slot < minSlot) {
+      throwIssuerVerificationUnavailable(
+        ['SOLANA_RPC_DEGRADED', 'ISSUER_VERIFICATION_UNAVAILABLE'],
+        `Solana RPC returned stale mint account context slot (${account.slot ?? 'missing'}) older than required slot ${minSlot}; retry after RPC catches up.`,
+      );
+    }
+  }
+
+  private invalidateSecurityMintApprovals(
+    securityMint: string,
+    kind: MintInvalidationKind,
+    message: string,
+    rejectedSlot: number | null = null,
+  ): number {
+    const nowMs = this.nowMs();
+    this.pruneRetiredInvalidations(nowMs);
+    const seq = ++this.nextInvalidationSeq;
+    const previous = this.securityMintInvalidations.get(securityMint);
+    const minContextSlot = maxContextSlot(
+      previous?.minContextSlot,
+      rejectedSlot,
+    );
+    this.securityMintInvalidations.delete(securityMint);
+    this.securityMintInvalidations.set(securityMint, {
+      seq,
+      kind,
+      message,
+      retireAfterMs: nowMs + LIVE_GUARD_MAX_LIFETIME_MS,
+      minContextSlot,
+    });
+    this.enforceInvalidationCapacity();
+    this.inputMintMetaCache.delete(securityMint);
+    return seq;
+  }
+
+  private isIdentityFailureEntry(entry: InternalGuardEntry): boolean {
+    return (
+      entry.response.reasonCodes.includes('ISSUER_AUTHORITY_MISMATCH') ||
+      entry.response.reasonCodes.includes('UNVERIFIED_INSTRUMENT_IDENTITY')
+    );
+  }
+
+  private isEntryInvalidatedForSecurityMint(
+    securityMint: string,
+    entry: InternalGuardEntry,
+  ): boolean {
+    if (entry.invalidatedDuringLoad === true) {
+      return true;
+    }
+    const record = this.securityMintInvalidations.get(securityMint);
+    const effectiveFloor = Math.max(
+      this.globalInvalidationFloorSeq,
+      record?.seq ?? 0,
+    );
+    if (effectiveFloor > 0 && (entry.evaluationSeq ?? 0) < effectiveFloor) {
+      return true;
+    }
+    const minSlot = record?.minContextSlot ?? null;
+    if (
+      minSlot !== null &&
+      !this.isIdentityFailureEntry(entry) &&
+      (entry.securityAccountSlot === undefined ||
+        entry.securityAccountSlot === null ||
+        entry.securityAccountSlot < minSlot)
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  private failClosedInvalidatedEntry(
+    pair: EligibleTradePair,
+    auditHash: string,
+    forBuild: boolean,
+  ): never {
+    const record = this.securityMintInvalidations.get(pair.securityMint);
+    if (record?.kind === 'UNSUPPORTED_INSTRUMENT') {
+      throwUnsupportedInstrument(pair, record.message);
+    }
+    if (
+      forBuild &&
+      (record?.kind === 'ISSUER_AUTHORITY_MISMATCH' ||
+        record?.kind === 'UNVERIFIED_INSTRUMENT_IDENTITY')
+    ) {
+      throw new PolicyGateBlockedError({
+        message: record.message,
+        verdict: 'BLOCK_RISK',
+        reasonCodes: [record.kind],
+        auditHash,
+        requiresCautionAck: false,
+      });
+    }
+    throwIssuerVerificationUnavailable(
+      ['ISSUER_VERIFICATION_UNAVAILABLE'],
+      record?.message ??
+        'Issuer identity verification was superseded by a newer rejection; retry after verification stabilizes.',
+    );
+  }
+
+  private liveGuardCacheOptions(securityMint: string) {
+    return {
+      ttlMs: LIVE_GUARD_TTL_MS,
+      swrMs: LIVE_GUARD_SWR_MS,
+      shouldCache: (entry: InternalGuardEntry): boolean =>
+        shouldCacheLiveGuardEntry(entry) &&
+        !this.isEntryInvalidatedForSecurityMint(securityMint, entry) &&
+        !this.isEntryHaltedSinceStart(securityMint, entry),
+    };
+  }
+
+  private async resolveLiveGuardEntry(params: {
+    readonly cacheKey: string;
+    readonly pair: EligibleTradePair;
+    readonly loader: (options?: {
+      readonly bypassEquityCaches?: boolean | undefined;
+    }) => Promise<InternalGuardEntry>;
+    readonly forBuild: boolean;
+    readonly reconfirmStatus?: boolean | undefined;
+    readonly forceFresh?: boolean | undefined;
+  }): Promise<InternalGuardEntry> {
+    const loadOptions = this.liveGuardCacheOptions(params.pair.securityMint);
+    if (params.forBuild && params.forceFresh) {
+      this.guardCache.delete(params.cacheKey);
+    }
+    const initialLoader = () =>
+      params.forBuild && params.forceFresh
+        ? params.loader({ bypassEquityCaches: true })
+        : params.loader();
+    let result = await this.guardCache.getOrLoad(
+      params.cacheKey,
+      initialLoader,
+      loadOptions,
+    );
+    if (result.status === 'MISS' && this.isIdentityFailureEntry(result.value)) {
+      return result.value;
+    }
+    const skipFreshStatusCheck =
+      result.value.response.verdict === 'BLOCK_RISK' ||
+      result.value.response.verdict === 'NO_POOL' ||
+      this.isIdentityFailureEntry(result.value);
+    const evidenceExpiredOrHalted =
+      result.status !== 'MISS' &&
+      !skipFreshStatusCheck &&
+      (!isGuardEntryEvidenceCurrentForBuild(result.value, this.nowMs()) ||
+        this.isEntryHaltedSinceStart(params.pair.securityMint, result.value));
+    const staleOrUnconfirmedForBuild =
+      params.forBuild &&
+      result.status !== 'MISS' &&
+      (result.status === 'HIT_STALE' ||
+        (!skipFreshStatusCheck &&
+          params.reconfirmStatus === true &&
+          !(await this.reconfirmIssuerStatusForBuild(
+            result.value,
+            params.pair,
+          ))));
+    const needsRefresh =
+      evidenceExpiredOrHalted ||
+      staleOrUnconfirmedForBuild ||
+      this.isEntryInvalidatedForSecurityMint(
+        params.pair.securityMint,
+        result.value,
+      );
+    if (!needsRefresh) {
+      return result.value;
+    }
+
+    // Deleting the stale or invalidated entry lets getOrLoad join any in-flight
+    // refresh started by triggerBackgroundRefresh without duplicate calls.
+    this.guardCache.delete(params.cacheKey);
+    result = await this.guardCache.getOrLoad(
+      params.cacheKey,
+      () =>
+        params.forBuild || evidenceExpiredOrHalted
+          ? params.loader({ bypassEquityCaches: true })
+          : params.loader(),
+      loadOptions,
+    );
+    if (result.status === 'MISS' && this.isIdentityFailureEntry(result.value)) {
+      return result.value;
+    }
+    if (
+      (params.forBuild || evidenceExpiredOrHalted) &&
+      result.value.response.verdict === 'EXECUTE' &&
+      (!isGuardEntryEvidenceCurrentForBuild(result.value, this.nowMs()) ||
+        (params.forBuild &&
+          params.reconfirmStatus === true &&
+          !(await this.reconfirmIssuerStatusForBuild(
+            result.value,
+            params.pair,
+          ))))
+    ) {
+      this.guardCache.delete(params.cacheKey);
+      const direct = await params.loader({ bypassEquityCaches: true });
+      if (loadOptions.shouldCache(direct)) {
+        this.guardCache.set(
+          params.cacheKey,
+          direct,
+          loadOptions.ttlMs,
+          loadOptions.swrMs,
+        );
+      }
+      result = { value: direct, status: 'MISS' };
+      if (this.isIdentityFailureEntry(result.value)) {
+        return result.value;
+      }
+    }
+    if (
+      (params.forBuild && result.status === 'HIT_STALE') ||
+      this.isEntryInvalidatedForSecurityMint(
+        params.pair.securityMint,
+        result.value,
+      )
+    ) {
+      this.guardCache.delete(params.cacheKey);
+      this.failClosedInvalidatedEntry(
+        params.pair,
+        result.value.response.auditHash,
+        params.forBuild,
+      );
+    }
+    if (
+      params.forBuild &&
+      this.isEntryHaltedSinceStart(params.pair.securityMint, result.value)
+    ) {
+      this.guardCache.delete(params.cacheKey);
+      throw new PolicyGateBlockedError({
+        message:
+          'Safe-Route swap blocked: xStocks issuer reported a trading halt during verification.',
+        verdict: 'WAIT_STALE_NAV',
+        reasonCodes: ['EQUITY_MARKET_CLOSED'],
+        auditHash: result.value.response.auditHash,
+        requiresCautionAck: false,
+      });
+    }
+    return result.value;
+  }
+
+  private async loadLiveGuardWithInvalidation(
+    request: SolanaGuardRequest,
+    pair: EligibleTradePair,
+    options: { readonly bypassEquityCaches?: boolean | undefined } = {},
+  ): Promise<InternalGuardEntry> {
+    const startedSeq = this.nextInvalidationSeq;
+    const startedHaltSeq = this.nextHaltSeq;
+    this.acquireMintRef(pair.securityMint);
+    try {
+      const entry = await this.evaluateLiveGuard(request, pair, options);
+      const identityReason: MintInvalidationKind | null =
+        entry.response.reasonCodes.includes('ISSUER_AUTHORITY_MISMATCH')
+          ? 'ISSUER_AUTHORITY_MISMATCH'
+          : entry.response.reasonCodes.includes(
+                'UNVERIFIED_INSTRUMENT_IDENTITY',
+              )
+            ? 'UNVERIFIED_INSTRUMENT_IDENTITY'
+            : null;
+      let entrySeq = startedSeq;
+      if (identityReason !== null) {
+        const message =
+          identityReason === 'ISSUER_AUTHORITY_MISMATCH'
+            ? 'Tokenized stock/ETF authority configuration does not match Backed xStocks on the latest account read.'
+            : 'Tokenized stock/ETF identity could not be verified against Backed xStocks on the latest account read.';
+        entrySeq = this.invalidateSecurityMintApprovals(
+          pair.securityMint,
+          identityReason,
+          message,
+          entry.securityAccountSlot ?? null,
+        );
+      }
+      const isHalted = isConfirmedHaltedGuard(
+        entry.response,
+        entry.equityEvidence,
+      );
+      const entryHaltSeq = isHalted
+        ? this.recordSecurityMintHalt(pair.securityMint)
+        : startedHaltSeq;
+      const candidate: InternalGuardEntry = {
+        ...entry,
+        evaluationSeq: entrySeq,
+        haltSeq: entryHaltSeq,
+      };
+      const invalidatedDuringLoad =
+        identityReason === null &&
+        this.isEntryInvalidatedForSecurityMint(pair.securityMint, candidate);
+      const haltedDuringLoad =
+        !isHalted && this.isEntryHaltedSinceStart(pair.securityMint, candidate);
+      return {
+        ...candidate,
+        ...(invalidatedDuringLoad ? { invalidatedDuringLoad: true } : {}),
+        ...(haltedDuringLoad ? { haltedDuringLoad: true } : {}),
+      };
+    } catch (error) {
+      if (error instanceof UnsupportedInstrumentError) {
+        this.invalidateSecurityMintApprovals(
+          pair.securityMint,
+          'UNSUPPORTED_INSTRUMENT',
+          error.message,
+        );
+      }
+      throw error;
+    } finally {
+      this.releaseMintRef(pair.securityMint);
+    }
+  }
+
+  private assertBuildEntryNotInvalidated(
+    effectiveMode: 'live' | 'replay',
+    pair: EligibleTradePair,
+    guardEntry: InternalGuardEntry,
+  ): void {
+    if (
+      effectiveMode === 'live' &&
+      this.isEntryInvalidatedForSecurityMint(pair.securityMint, guardEntry)
+    ) {
+      this.failClosedInvalidatedEntry(
+        pair,
+        guardEntry.response.auditHash,
+        true,
+      );
+    }
+  }
+
+  private assertSellAccountRolesValid(
+    request: SafeRouteBuildRequest,
+    auditHash: string,
+    account: ParsedSolanaMintAccount | undefined,
+  ): void {
+    if (!account || account.degraded) {
+      const message =
+        'Solana RPC mint account telemetry is temporarily unavailable; held token issuer identity cannot be verified.';
+      this.invalidateSecurityMintApprovals(
+        request.inputMint,
+        'ISSUER_VERIFICATION_UNAVAILABLE',
+        message,
+        account?.slot ?? null,
+      );
+      throwIssuerVerificationUnavailable(
+        ['SOLANA_RPC_DEGRADED', 'ISSUER_VERIFICATION_UNAVAILABLE'],
+        message,
+      );
+    }
+    const issuer = REGULATED_RWA_ISSUERS[XSTOCKS_ISSUER_ID];
+    if (!issuer || !verifyIssuerRoles(issuer, account, false)) {
+      const message =
+        'Held tokenized stock/ETF authority configuration does not match Backed xStocks on the latest account read.';
+      this.invalidateSecurityMintApprovals(
+        request.inputMint,
+        'ISSUER_AUTHORITY_MISMATCH',
+        message,
+        account.slot,
+      );
+      throw new PolicyGateBlockedError({
+        message,
+        verdict: 'BLOCK_RISK',
+        reasonCodes: ['ISSUER_AUTHORITY_MISMATCH'],
+        auditHash,
+        requiresCautionAck: false,
+      });
+    }
+    this.assertSecurityAccountFreshForMint(request.inputMint, account);
   }
 
   async buildSafeRouteSwap(
@@ -1298,23 +2210,46 @@ export class SolanaGuardService {
     if (request.mode !== 'memo_only' && effectiveMode === 'replay') {
       throw new ReplaySwapBlockedError();
     }
+    const pair = requireEligibleTradePair(request.inputMint, request.mint);
+    if (effectiveMode === 'live') {
+      this.acquireMintRef(pair.securityMint);
+    }
+    try {
+      return await this.executeSafeRouteBuild(request, pair, effectiveMode, 0);
+    } finally {
+      if (effectiveMode === 'live') {
+        this.releaseMintRef(pair.securityMint);
+      }
+    }
+  }
 
+  private async executeSafeRouteBuild(
+    request: SafeRouteBuildRequest,
+    pair: EligibleTradePair,
+    effectiveMode: 'live' | 'replay',
+    attempt: number,
+  ): Promise<SafeRouteBuildResponse> {
+    const cacheKey = `guard:solana:${effectiveMode}:${request.mint}:${request.inputMint}:${request.amountAtomic}:${request.slippageBps}:false`;
     const guardEntry = await this.resolveGuardEntryForBuild(
       request,
+      pair,
       effectiveMode,
+      { forceFresh: attempt > 0 },
     );
     const guard = guardEntry.response;
 
-    this.assertBuildPolicyGate(request, guard);
+    this.assertBuildPolicyGate(pair, request, guard, guardEntry.equityEvidence);
 
     const rpcOptions: SolanaRpcOptions = {
       rpcUrl: this.config.solanaRpcUrl,
       fallbackRpcUrl: this.config.solanaRpcFallbackUrl,
       timeoutMs: this.config.collectorTimeoutMs ?? DEFAULT_COLLECTOR_TIMEOUT_MS,
+      ...(this.config.now !== undefined ? { now: this.config.now } : {}),
     };
     const inputMintMeta = await this.resolveInputMintMetaForBuild(
-      request.inputMint,
-      guard,
+      pair,
+      request,
+      guardEntry,
       effectiveMode,
       rpcOptions,
     );
@@ -1383,6 +2318,7 @@ export class SolanaGuardService {
       }
       const validForSeconds = computeValidForSeconds(expiresAtMs, nowFn());
 
+      this.assertBuildEntryNotInvalidated(effectiveMode, pair, guardEntry);
       return SafeRouteBuildResponseSchema.parse({
         unsignedTransactionBase64: assembled.unsignedTransactionBase64,
         transactionVersion: request.transactionVersion,
@@ -1464,13 +2400,22 @@ export class SolanaGuardService {
       });
       return check;
     };
+    const validatePayload = (payload: JupiterBuildPayload) =>
+      this.validateSelectedBuildPayload({
+        request,
+        pair,
+        guardEntry,
+        payload,
+      });
     let activeBuildPayload = buildPayload;
     let activeAssembled: AssembledUnsignedTransaction;
     let preflight: Awaited<ReturnType<typeof checkFunding>>;
     let lifetimeCommitment: 'jupiter' | 'confirmed' | 'finalized';
+    let minOutAmountAtomic: string;
     if (request.transactionVersion === 1) {
       const built = await this.buildV1Swap({
         checkFunding,
+        validatePayload,
         request,
         guard,
         fallbackSlot: guardEntry.slot,
@@ -1481,9 +2426,11 @@ export class SolanaGuardService {
       activeAssembled = built.assembled;
       preflight = built.preflight;
       lifetimeCommitment = built.lifetimeCommitment;
+      minOutAmountAtomic = built.minOutAmountAtomic;
     } else {
       const built = await this.buildV0Swap({
         checkFunding,
+        validatePayload,
         request,
         guard,
         fallbackSlot: guardEntry.slot,
@@ -1496,7 +2443,44 @@ export class SolanaGuardService {
       activeAssembled = built.assembled;
       preflight = built.preflight;
       lifetimeCommitment = built.lifetimeCommitment;
+      minOutAmountAtomic = built.minOutAmountAtomic;
     }
+
+    this.assertBuildEntryNotInvalidated(effectiveMode, pair, guardEntry);
+    if (
+      effectiveMode === 'live' &&
+      (await this.shouldRefreshSwapBeforeReturn({
+        pair,
+        guardEntry,
+        builtAtMs,
+        finalNowMs: nowFn(),
+      }))
+    ) {
+      this.guardCache.delete(cacheKey);
+      if (attempt === 0) {
+        return this.executeSafeRouteBuild(
+          request,
+          pair,
+          effectiveMode,
+          attempt + 1,
+        );
+      }
+      if (this.isEntryHaltedSinceStart(pair.securityMint, guardEntry)) {
+        throw new PolicyGateBlockedError({
+          message:
+            'Safe-Route swap blocked: xStocks issuer reported a trading halt during transaction assembly.',
+          verdict: 'WAIT_STALE_NAV',
+          reasonCodes: ['EQUITY_MARKET_CLOSED'],
+          auditHash: guard.auditHash,
+          requiresCautionAck: false,
+        });
+      }
+      throwIssuerVerificationUnavailable(
+        ['ISSUER_VERIFICATION_UNAVAILABLE'],
+        'Equity reference or issuer trading status changed during transaction assembly; retry the swap build.',
+      );
+    }
+
     const finalExpiresAtMs =
       lifetimeCommitment === 'finalized'
         ? builtAtMs + SAFE_ROUTE_FINALIZED_TX_VALID_FOR_SECONDS * 1_000
@@ -1522,7 +2506,7 @@ export class SolanaGuardService {
       simulationSummary: {
         inAmountAtomic: activeBuildPayload.inAmount,
         outAmountAtomic: activeBuildPayload.outAmount,
-        minOutAmountAtomic: activeBuildPayload.minOutAmount,
+        minOutAmountAtomic,
         priceImpactBps: activeBuildPayload.priceImpactBps,
         router: activeBuildPayload.router,
       },
@@ -1812,6 +2796,7 @@ export class SolanaGuardService {
     readonly checkFunding: (
       assembled: AssembledUnsignedTransaction,
     ) => Promise<ReturnType<typeof evaluateWalletSolPreflight>>;
+    readonly validatePayload: (payload: JupiterBuildPayload) => string;
     readonly request: SafeRouteBuildRequest;
     readonly guard: SolanaGuardResponse;
     readonly fallbackSlot: number;
@@ -1820,7 +2805,7 @@ export class SolanaGuardService {
     readonly initialBuildPayload: JupiterBuildPayload;
     readonly rpcOptions: SolanaRpcOptions;
   }) {
-    const { activeBuildPayload, activeAssembled } =
+    const { activeBuildPayload, activeAssembled, minOutAmountAtomic } =
       await this.assembleSwapWithRetry({
         request: params.request,
         guard: params.guard,
@@ -1828,6 +2813,7 @@ export class SolanaGuardService {
         outputTokenProgram: params.outputTokenProgram,
         baseBuildParams: params.baseBuildParams,
         initialBuildPayload: params.initialBuildPayload,
+        validatePayload: params.validatePayload,
       });
     const finalize = async (assembled: AssembledUnsignedTransaction) => {
       const preflight = await params.checkFunding(assembled);
@@ -1842,6 +2828,7 @@ export class SolanaGuardService {
         buildPayload: activeBuildPayload,
         assembled,
         preflight,
+        minOutAmountAtomic,
       };
     };
 
@@ -1873,6 +2860,7 @@ export class SolanaGuardService {
     readonly checkFunding: (
       assembled: AssembledUnsignedTransaction,
     ) => Promise<ReturnType<typeof evaluateWalletSolPreflight>>;
+    readonly validatePayload: (payload: JupiterBuildPayload) => string;
     readonly request: SafeRouteBuildRequest;
     readonly guard: SolanaGuardResponse;
     readonly fallbackSlot: number;
@@ -1880,6 +2868,7 @@ export class SolanaGuardService {
     readonly buildPayload: JupiterBuildPayload;
     readonly rpcOptions: SolanaRpcOptions;
   }) {
+    const minOutAmountAtomic = params.validatePayload(params.buildPayload);
     const slot = params.buildPayload.slot ?? params.fallbackSlot;
     const candidateMemo = params.request.includeMemoReceipt
       ? formatMemoReceipt(params.guard.verdict, params.guard.auditHash, slot)
@@ -2000,32 +2989,121 @@ export class SolanaGuardService {
     });
     return {
       ...retried.value,
+      minOutAmountAtomic,
       lifetimeCommitment: retried.lifetimeCommitment,
     };
   }
 
+  private validateSelectedBuildPayload(params: {
+    readonly request: SafeRouteBuildRequest;
+    readonly pair: EligibleTradePair;
+    readonly guardEntry: InternalGuardEntry;
+    readonly payload: JupiterBuildPayload;
+  }): string {
+    const guard = params.guardEntry.response;
+    const result = validateFinalSwapBuildTerms({
+      payload: params.payload,
+      request: {
+        inputMint: params.request.inputMint,
+        outputMint: params.request.mint,
+        amountAtomic: params.request.amountAtomic,
+      },
+      direction: params.pair.direction,
+      guardVerdict: guard.verdict,
+      referenceStatus: guard.telemetry.xstockPeg.referenceStatus,
+      referencePriceUsd1e8: parseDecimalToFixed1e8(
+        guard.telemetry.xstockPeg.referencePriceUsd,
+      ),
+      securityDecimals: params.guardEntry.securityDecimals ?? null,
+      settlementDecimals: params.guardEntry.settlementDecimals ?? null,
+      settlementUsdPrice1e8: params.guardEntry.settlementUsdPrice1e8 ?? null,
+      scaledUiActiveMultiplier: guard.telemetry.xstockPeg.scaledUiMultiplier,
+    });
+    if (result.status === 'VALID' && result.minOutAmountAtomic !== null) {
+      return result.minOutAmountAtomic;
+    }
+    if (result.status === 'INVALID_TERMS') {
+      throw new PolicyGateBlockedError({
+        message: result.message,
+        verdict: guard.verdict,
+        reasonCodes: [result.reasonCode ?? 'SWAP_BUILD_TERMS_INVALID'],
+        auditHash: guard.auditHash,
+        requiresCautionAck: false,
+      });
+    }
+    if (result.status === 'UNVERIFIABLE_BOUNDS') {
+      throw new PolicyGateBlockedError({
+        message: result.message,
+        verdict: 'CAUTION',
+        reasonCodes: [result.reasonCode ?? 'EQUITY_REFERENCE_UNAVAILABLE'],
+        auditHash: guard.auditHash,
+        requiresCautionAck: true,
+      });
+    }
+    throw new PolicyGateBlockedError({
+      message: result.message,
+      verdict: result.verdict ?? 'CAUTION',
+      reasonCodes: [result.reasonCode ?? 'XSTOCK_PEG_DRIFT'],
+      auditHash: guard.auditHash,
+      requiresCautionAck: result.requiresCautionAck,
+    });
+  }
+
   private assertBuildPolicyGate(
+    pair: EligibleTradePair,
     request: SafeRouteBuildRequest,
     guard: SolanaGuardResponse,
+    equityEvidence?: EquityExecutionEvidence,
   ): void {
+    if (request.mode !== 'memo_only') {
+      if (guard.dataMode === 'RECORDED_REPLAY' || guard.recordedAt !== null) {
+        throw new ReplaySwapBlockedError();
+      }
+      const simulation = guard.telemetry.jupiterSimulation;
+      if (
+        guard.mint !== request.mint ||
+        simulation.inputMint !== request.inputMint ||
+        BigInt(simulation.inputAmountAtomic) !== BigInt(request.amountAtomic)
+      ) {
+        throw new GuardEvidenceMismatchError();
+      }
+    }
+    assertGuardResponseVerifiedIdentity(pair, guard, {
+      onUnavailable: (codes, message) => {
+        const degradedReasonCodes = [...codes];
+        throw new GuardUpstreamDegradedError({
+          message,
+          degradedReasonCodes,
+          reasonCodes: degradedReasonCodes,
+        });
+      },
+      onBlocked: (failure, auditHash) => {
+        throw new PolicyGateBlockedError({
+          message: failure.message,
+          verdict: 'BLOCK_RISK',
+          reasonCodes: [failure.code],
+          auditHash,
+          requiresCautionAck: false,
+        });
+      },
+    });
     if (request.mode === 'memo_only') {
       return;
-    }
-    if (guard.dataMode === 'RECORDED_REPLAY' || guard.recordedAt !== null) {
-      throw new ReplaySwapBlockedError();
-    }
-    const simulation = guard.telemetry.jupiterSimulation;
-    if (
-      guard.mint !== request.mint ||
-      simulation.inputMint !== request.inputMint ||
-      BigInt(simulation.inputAmountAtomic) !== BigInt(request.amountAtomic)
-    ) {
-      throw new GuardEvidenceMismatchError();
     }
     if (guard.verdict === 'BLOCK_RISK' || guard.verdict === 'NO_POOL') {
       throw new PolicyGateBlockedError({
         message: `Safe-Route swap blocked by deterministic policy gate (${guard.verdict}): ${guard.reasonCodes.join(', ')}.`,
         verdict: guard.verdict,
+        reasonCodes: guard.reasonCodes,
+        auditHash: guard.auditHash,
+        requiresCautionAck: false,
+      });
+    }
+    if (isConfirmedHaltedGuard(guard, equityEvidence)) {
+      throw new PolicyGateBlockedError({
+        message:
+          'Safe-Route swap blocked: xStocks issuer reports trading halted for this asset.',
+        verdict: 'WAIT_STALE_NAV',
         reasonCodes: guard.reasonCodes,
         auditHash: guard.auditHash,
         requiresCautionAck: false,
@@ -2047,11 +3125,14 @@ export class SolanaGuardService {
   }
 
   private async resolveInputMintMetaForBuild(
-    inputMint: string,
-    guard: SolanaGuardResponse,
+    pair: EligibleTradePair,
+    request: SafeRouteBuildRequest,
+    guardEntry: InternalGuardEntry,
     effectiveMode: 'live' | 'replay',
     rpcOptions: SolanaRpcOptions,
   ): Promise<InputMintMetadata> {
+    const { inputMint } = request;
+    const guard = guardEntry.response;
     const known = KNOWN_INPUT_MINT_META[inputMint];
     if (known) {
       return known;
@@ -2065,11 +3146,40 @@ export class SolanaGuardService {
         metadataUri: null,
       };
     }
+    const isLiveSell = pair.direction === 'SELL' && effectiveMode === 'live';
+    const carried = guardEntry.inputMintMeta;
+    if (
+      carried &&
+      carried.decimals !== null &&
+      carried.tokenProgram !== 'unknown' &&
+      (!isLiveSell || carried.account !== undefined)
+    ) {
+      if (isLiveSell) {
+        this.assertSellAccountRolesValid(
+          request,
+          guard.auditHash,
+          carried.account,
+        );
+      }
+      return carried;
+    }
+    const sellMinSlot = isLiveSell
+      ? this.getMinContextSlotForSecurityMint(inputMint)
+      : undefined;
     const fetched = await this.resolveInputMintMetadata(
       inputMint,
       effectiveMode,
-      rpcOptions,
+      sellMinSlot !== undefined
+        ? { ...rpcOptions, minContextSlot: sellMinSlot }
+        : rpcOptions,
     );
+    if (isLiveSell) {
+      this.assertSellAccountRolesValid(
+        request,
+        guard.auditHash,
+        fetched.account,
+      );
+    }
     const sim = guard.telemetry.jupiterSimulation;
     if (
       fetched.decimals === null &&
@@ -2078,6 +3188,7 @@ export class SolanaGuardService {
       (sim.inputMintDecimals !== null || sim.inputMintSymbol !== null)
     ) {
       return {
+        ...(fetched.account ? { account: fetched.account } : {}),
         symbol: sim.inputMintSymbol,
         decimals: sim.inputMintDecimals,
         tokenProgram: fetched.tokenProgram,
@@ -2107,37 +3218,51 @@ export class SolanaGuardService {
         metadataUri: null,
       };
     }
+    const minSlot = rpcOptions.minContextSlot;
+    const isFreshMeta = (meta: InputMintMetadata): boolean =>
+      minSlot === undefined ||
+      (meta.account?.slot !== undefined &&
+        meta.account.slot !== null &&
+        meta.account.slot >= minSlot);
+    const loadMeta = async (): Promise<InputMintMetadata> => {
+      const fetched = await fetchMintDecimalsAndSymbol(inputMint, rpcOptions);
+      if (
+        fetched.decimals === null &&
+        fetched.symbol === null &&
+        fetched.tokenProgram === 'unknown'
+      ) {
+        throw new Error('INPUT_MINT_META_UNAVAILABLE');
+      }
+      return {
+        account: fetched.account,
+        symbol: canonicalSymbol ?? displaySymbol(inputMint) ?? fetched.symbol,
+        decimals: fetched.decimals,
+        tokenProgram: fetched.tokenProgram,
+        scaledUiAmountConfig: fetched.scaledUiAmountConfig,
+        metadataUri: fetched.metadataUri,
+      };
+    };
     try {
+      if (minSlot !== undefined) {
+        const existing = this.inputMintMetaCache.get(inputMint);
+        if (existing && !isFreshMeta(existing)) {
+          this.inputMintMetaCache.delete(inputMint);
+        }
+      }
       const cached = await this.inputMintMetaCache.getOrLoad(
         inputMint,
-        async () => {
-          const fetched = await fetchMintDecimalsAndSymbol(
-            inputMint,
-            rpcOptions,
-          );
-          if (
-            fetched.decimals === null &&
-            fetched.symbol === null &&
-            fetched.tokenProgram === 'unknown'
-          ) {
-            throw new Error('INPUT_MINT_META_UNAVAILABLE');
-          }
-          return {
-            account: fetched.account,
-            symbol:
-              canonicalSymbol ?? displaySymbol(inputMint) ?? fetched.symbol,
-            decimals: fetched.decimals,
-            tokenProgram: fetched.tokenProgram,
-            scaledUiAmountConfig: fetched.scaledUiAmountConfig,
-            metadataUri: fetched.metadataUri,
-          };
-        },
+        loadMeta,
         {
           ttlMs: INPUT_MINT_META_TTL_MS,
-          shouldCache: () => !!this.config.coingeckoMode,
+          shouldCache: (value) =>
+            !!this.config.coingeckoMode && isFreshMeta(value),
           swrMs: INPUT_MINT_META_SWR_MS,
         },
       );
+      if (!isFreshMeta(cached.value)) {
+        this.inputMintMetaCache.delete(inputMint);
+        return await loadMeta();
+      }
       return cached.value;
     } catch {
       return {
@@ -2410,10 +3535,15 @@ export class SolanaGuardService {
     readonly outputTokenProgram: TokenProgramLabel;
     readonly baseBuildParams: Parameters<typeof fetchJupiterBuildPayload>[0];
     readonly initialBuildPayload: JupiterBuildPayload;
+    readonly validatePayload: (payload: JupiterBuildPayload) => string;
   }): Promise<{
     readonly activeBuildPayload: JupiterBuildPayload;
     readonly activeAssembled: AssembledUnsignedTransaction;
+    readonly minOutAmountAtomic: string;
   }> {
+    const initialMinOutAmountAtomic = params.validatePayload(
+      params.initialBuildPayload,
+    );
     let initialAssembled: AssembledUnsignedTransaction | null = null;
     let initialSizeError: unknown = null;
     try {
@@ -2443,6 +3573,7 @@ export class SolanaGuardService {
       return {
         activeBuildPayload: params.initialBuildPayload,
         activeAssembled: initialAssembled,
+        minOutAmountAtomic: initialMinOutAmountAtomic,
       };
     }
 
@@ -2451,6 +3582,7 @@ export class SolanaGuardService {
         ...params.baseBuildParams,
         maxBytes: JUPITER_MAX_BYTES_RETRY,
       });
+      const retryMinOutAmountAtomic = params.validatePayload(retryBuildPayload);
       const retryAssembled = this.tryAssembleSwap({
         request: params.request,
         guard: params.guard,
@@ -2468,9 +3600,13 @@ export class SolanaGuardService {
         return {
           activeBuildPayload: retryBuildPayload,
           activeAssembled: retryAssembled,
+          minOutAmountAtomic: retryMinOutAmountAtomic,
         };
       }
     } catch (retryError) {
+      if (retryError instanceof PolicyGateBlockedError) {
+        throw retryError;
+      }
       if (initialAssembled === null) {
         throw initialSizeError ?? retryError;
       }
@@ -2483,6 +3619,7 @@ export class SolanaGuardService {
     return {
       activeBuildPayload: params.initialBuildPayload,
       activeAssembled: initialAssembled,
+      minOutAmountAtomic: initialMinOutAmountAtomic,
     };
   }
 
@@ -2490,6 +3627,11 @@ export class SolanaGuardService {
     mode: 'live' | 'replay' = 'live',
   ): Promise<PresetsResponse> {
     const basePresets = listReplayPresetDefinitions(this.config.replayDir);
+    const replayStockPresets = basePresets.filter(
+      (preset) =>
+        preset.id === 'nvdax-xstock' ||
+        OFFLINE_RWA_SEED_MINTS[preset.mint] !== undefined,
+    );
     const effectiveMode: 'live' | 'replay' =
       mode === 'replay' || this.config.coingeckoMode === 'replay'
         ? 'replay'
@@ -2501,7 +3643,7 @@ export class SolanaGuardService {
         snapshots.map((item) => [item.snapshot.fixtureId, item]),
       );
 
-      const enriched = basePresets.map((preset) => {
+      const enriched = replayStockPresets.map((preset) => {
         const match = snapshotById.get(preset.id);
         if (!match) return preset;
         const parsed = parseCoinGeckoRawBundle(
@@ -2531,16 +3673,40 @@ export class SolanaGuardService {
       });
     }
 
+    const replayByMint = new Map(
+      replayStockPresets.map((preset) => [preset.mint, preset]),
+    );
+    const orderedSymbols = ['NVDAx', 'TSLAx', 'AAPLx', 'SPYx'] as const;
+    const seedsBySymbol = new Map(
+      Object.values(OFFLINE_RWA_SEED_MINTS).map((seed) => [seed.symbol, seed]),
+    );
+    const livePresets = orderedSymbols.flatMap((symbol) => {
+      const seed = seedsBySymbol.get(symbol);
+      if (!seed) return [];
+      const replayPreset = replayByMint.get(seed.mint);
+      if (replayPreset) return [replayPreset];
+      return [
+        {
+          id: `${symbol.toLowerCase()}-xstock`,
+          label: `Solana xStock (${symbol})`,
+          category: 'XSTOCK' as const,
+          mint: seed.mint,
+          symbol: seed.symbol,
+          inputMint: USDC_MINT,
+          defaultAmountAtomic: '100000000',
+          replayFixtureId: null,
+        },
+      ];
+    });
+
     if (!this.config.coingeckoMode)
       return PresetsResponseSchema.parse({
         schemaVersion: '2.0.0',
         dataMode: 'LIVE',
         attribution: null,
-        presets: basePresets,
+        presets: livePresets,
       });
-    const activeMints = basePresets
-      .filter((preset) => preset.category !== 'NO_POOL')
-      .map((preset) => preset.mint);
+    const activeMints = livePresets.map((preset) => preset.mint);
     const multi = await fetchCoinGeckoMultiTokens(activeMints, {
       mode: this.config.coingeckoMode ?? 'auto',
       proApiKey: this.config.coingeckoProApiKey,
@@ -2548,7 +3714,7 @@ export class SolanaGuardService {
       timeoutMs: this.config.collectorTimeoutMs ?? DEFAULT_COLLECTOR_TIMEOUT_MS,
     });
 
-    const presets = basePresets.map((preset) => {
+    const presets = livePresets.map((preset) => {
       const liveSummary = multi.items[preset.mint];
       return {
         ...preset,
@@ -2571,7 +3737,9 @@ export class SolanaGuardService {
 
   private async resolveGuardEntryForBuild(
     request: SafeRouteBuildRequest,
+    pair: EligibleTradePair,
     mode: 'live' | 'replay',
+    options: { readonly forceFresh?: boolean | undefined } = {},
   ): Promise<InternalGuardEntry> {
     const cacheKey = `guard:solana:${mode}:${request.mint}:${request.inputMint}:${request.amountAtomic}:${request.slippageBps}:false`;
 
@@ -2587,6 +3755,7 @@ export class SolanaGuardService {
           mode: 'replay',
           explain: false,
         }),
+        pair,
       );
       this.guardCache.set(
         cacheKey,
@@ -2597,26 +3766,23 @@ export class SolanaGuardService {
       return entry;
     }
 
-    const result = await this.guardCache.getOrLoad(
+    const guardReq = SolanaGuardRequestSchema.parse({
+      mint: request.mint,
+      inputMint: request.inputMint,
+      amountAtomic: request.amountAtomic,
+      maxSlippageBps: request.slippageBps,
+      mode: 'live',
+      explain: false,
+    });
+    return this.resolveLiveGuardEntry({
       cacheKey,
-      () =>
-        this.evaluateLiveGuard(
-          SolanaGuardRequestSchema.parse({
-            mint: request.mint,
-            inputMint: request.inputMint,
-            amountAtomic: request.amountAtomic,
-            maxSlippageBps: request.slippageBps,
-            mode: 'live',
-            explain: false,
-          }),
-        ),
-      {
-        ttlMs: LIVE_GUARD_TTL_MS,
-        swrMs: LIVE_GUARD_SWR_MS,
-        shouldCache: shouldCacheLiveGuardEntry,
-      },
-    );
-    return result.value;
+      pair,
+      loader: (loadOptions) =>
+        this.loadLiveGuardWithInvalidation(guardReq, pair, loadOptions),
+      forBuild: true,
+      reconfirmStatus: request.mode === 'swap_with_memo',
+      forceFresh: options.forceFresh,
+    });
   }
 
   private async resolveVerifiedFeeConfig(
@@ -2668,7 +3834,11 @@ export class SolanaGuardService {
     readonly fallbackSymbol: string | null;
     readonly timeoutMs: number;
     readonly nowMs: number;
-  }): Promise<EvaluatedXStockEquity> {
+    readonly bypassEquityCaches?: boolean | undefined;
+  }): Promise<{
+    readonly xstock: EvaluatedXStockEquity;
+    readonly xstockSymbol: string | null;
+  }> {
     const resolvedXStockSymbol =
       CANONICAL_RWA_REGISTRY[params.mint]?.symbol ??
       params.fallbackSymbol ??
@@ -2683,6 +3853,10 @@ export class SolanaGuardService {
         diaLuminaEnabled: this.config.diaLuminaEnabled,
         xstocksIssuerQuoteFallback: this.config.xstocksIssuerQuoteFallback,
         xstockSymbol: resolvedXStockSymbol,
+        securityMint: params.mint,
+        ...(params.bypassEquityCaches
+          ? { bypassDiaQuoteCache: true, bypassIssuerStatusCache: true }
+          : {}),
         timeoutMs: Math.min(
           this.config.equityRefTimeoutMs ?? DEFAULT_EQUITY_REF_TIMEOUT_MS,
           params.timeoutMs,
@@ -2713,19 +3887,22 @@ export class SolanaGuardService {
     );
 
     return {
-      ...result,
-      dexPriceSource:
-        result.dexPriceUsd === null
-          ? null
-          : useMarket
-            ? 'MARKET_PROVIDER'
-            : 'JUPITER_USDC_EXECUTION',
-      dexPriceUnavailableReason:
-        result.dexPriceUsd !== null
-          ? null
-          : useMarket
-            ? 'INVALID_MULTIPLIER'
-            : (params.execution.reason ?? 'INVALID_MULTIPLIER'),
+      xstock: {
+        ...result,
+        dexPriceSource:
+          result.dexPriceUsd === null
+            ? null
+            : useMarket
+              ? 'MARKET_PROVIDER'
+              : 'JUPITER_USDC_EXECUTION',
+        dexPriceUnavailableReason:
+          result.dexPriceUsd !== null
+            ? null
+            : useMarket
+              ? 'INVALID_MULTIPLIER'
+              : (params.execution.reason ?? 'INVALID_MULTIPLIER'),
+      },
+      xstockSymbol: resolvedXStockSymbol,
     };
   }
 
@@ -2737,8 +3914,10 @@ export class SolanaGuardService {
     readonly issuerMints: ReadonlyMap<string, IssuerListedMint> | null;
     readonly timeoutMs: number;
     readonly nowMs: number;
+    readonly bypassEquityCaches?: boolean | undefined;
   }): Promise<{
     readonly xstock: EvaluatedXStockEquity;
+    readonly xstockSymbol?: string | null | undefined;
     readonly xstockSourceUrl?: string | undefined;
     readonly xstockDexSourceUrl?: string | undefined;
     readonly resolvedInputSymbol: string | null;
@@ -2784,7 +3963,7 @@ export class SolanaGuardService {
       return { xstock, resolvedInputSymbol };
     }
 
-    const xstock = await this.runEquityReferenceForMint({
+    const evaluated = await this.runEquityReferenceForMint({
       execution: params.execution,
       detection,
       mint: params.inputMint,
@@ -2793,10 +3972,12 @@ export class SolanaGuardService {
       fallbackSymbol: issuerListedMint?.symbol ?? params.inputMintMeta.symbol,
       timeoutMs: params.timeoutMs,
       nowMs: params.nowMs,
+      bypassEquityCaches: params.bypassEquityCaches,
     });
 
     return {
-      xstock,
+      xstock: evaluated.xstock,
+      xstockSymbol: evaluated.xstockSymbol,
       xstockSourceUrl: `https://solscan.io/token/${params.inputMint}`,
       xstockDexSourceUrl:
         inputCoinGecko?.sourceUrl ??
@@ -2808,6 +3989,7 @@ export class SolanaGuardService {
   private async resolveLiveXStockEvaluation(params: {
     readonly jupiter: ParsedJupiterRoundTrip;
     readonly request: SolanaGuardRequest;
+    readonly pair: EligibleTradePair;
     readonly solanaMint: ParsedSolanaMintAccount;
     readonly coingecko: ParsedCoinGeckoTelemetry;
     readonly inputMintMeta: InputMintMetadata;
@@ -2815,8 +3997,10 @@ export class SolanaGuardService {
     readonly issuerMints: ReadonlyMap<string, IssuerListedMint> | null;
     readonly timeoutMs: number;
     readonly nowMs: number;
+    readonly bypassEquityCaches?: boolean | undefined;
   }): Promise<{
     readonly xstock: EvaluatedXStockEquity;
+    readonly xstockSymbol?: string | null | undefined;
     readonly xstockSourceUrl?: string | undefined;
     readonly xstockDexSourceUrl?: string | undefined;
     readonly resolvedInputSymbol: string | null;
@@ -2838,7 +4022,7 @@ export class SolanaGuardService {
     });
 
     if (targetDetection.isXStock) {
-      const xstock = await this.runEquityReferenceForMint({
+      const evaluated = await this.runEquityReferenceForMint({
         execution: executionPrice(
           params.jupiter,
           params.request.inputMint === USDC_MINT,
@@ -2856,9 +4040,11 @@ export class SolanaGuardService {
           params.coingecko.symbol,
         timeoutMs: params.timeoutMs,
         nowMs: params.nowMs,
+        bypassEquityCaches: params.bypassEquityCaches,
       });
       return {
-        xstock,
+        xstock: evaluated.xstock,
+        xstockSymbol: evaluated.xstockSymbol,
         xstockSourceUrl: params.solanaMint.sourceUrl,
         xstockDexSourceUrl: params.coingecko.sourceUrl,
         resolvedInputSymbol: params.inputMintMeta.symbol,
@@ -2882,13 +4068,17 @@ export class SolanaGuardService {
         issuerMints: params.issuerMints,
         timeoutMs: params.timeoutMs,
         nowMs: params.nowMs,
+        bypassEquityCaches: params.bypassEquityCaches,
       });
     }
 
     const xstock = await fetchXStockEquityPeg(
       targetDetection,
       params.coingecko.priceUsd1e8,
-      { nowUnixSeconds: Math.floor(params.nowMs / 1000) },
+      {
+        nowUnixSeconds: Math.floor(params.nowMs / 1000),
+        securityMint: params.pair.securityMint,
+      },
     );
     return { xstock, resolvedInputSymbol: params.inputMintMeta.symbol };
   }
@@ -2928,21 +4118,245 @@ export class SolanaGuardService {
     };
   }
 
+  private checkEligibilityResult(
+    pair: EligibleTradePair,
+    securityAccount: ParsedSolanaMintAccount,
+    membership: IssuerMembershipCheck,
+    replay: boolean,
+  ): SecurityIdentityFailure | undefined {
+    const eligibility = evaluateInstrumentEligibility({
+      pair,
+      securityAccount,
+      membership,
+      replay,
+    });
+    if (eligibility.status === 'UNAVAILABLE') {
+      throwIssuerVerificationUnavailable(
+        eligibility.degradedReasonCodes,
+        eligibility.message,
+      );
+    }
+    if (eligibility.status === 'UNSUPPORTED') {
+      throwUnsupportedInstrument(pair, eligibility.message);
+    }
+    if (eligibility.status === 'UNVERIFIED_IDENTITY') {
+      return {
+        code: eligibility.reasonCode,
+        message: eligibility.message,
+        mint: eligibility.securityMint,
+      };
+    }
+    return undefined;
+  }
+
+  private async runColdSecurityPrecheck(
+    pair: EligibleTradePair,
+    rpcOptions: SolanaRpcOptions,
+    timeoutMs: number,
+  ): Promise<{
+    readonly securityAccount: ParsedSolanaMintAccount;
+    readonly membership: IssuerMembershipCheck;
+    readonly securityIdentityFailure: SecurityIdentityFailure | undefined;
+  }> {
+    const securityAccount = await fetchParsedMintAccount(
+      pair.securityMint,
+      rpcOptions,
+    );
+    const membership = await this.resolveSecurityMembership(
+      pair.securityMint,
+      securityAccount.metadataUri,
+      timeoutMs,
+    );
+    const securityIdentityFailure = this.checkEligibilityResult(
+      pair,
+      securityAccount,
+      membership,
+      false,
+    );
+    if (securityIdentityFailure !== undefined) {
+      this.invalidateSecurityMintApprovals(
+        pair.securityMint,
+        securityIdentityFailure.code,
+        securityIdentityFailure.message,
+        securityAccount.slot,
+      );
+    } else {
+      this.assertSecurityAccountFreshForMint(
+        pair.securityMint,
+        securityAccount,
+        rpcOptions.minContextSlot,
+      );
+    }
+    return { securityAccount, membership, securityIdentityFailure };
+  }
+
+  private buildLiveInputMintPromise(
+    pair: EligibleTradePair,
+    prefetchedSecurityAccount: ParsedSolanaMintAccount | null,
+    rpcOptions: SolanaRpcOptions,
+  ): Promise<InputMintMetadata | null> {
+    if (pair.direction !== 'SELL') {
+      return this.resolveInputMintMetadata(pair.inputMint, 'live', rpcOptions);
+    }
+    if (prefetchedSecurityAccount !== null) {
+      return Promise.resolve(
+        inputMintMetaFromAccount(pair.securityMint, prefetchedSecurityAccount),
+      );
+    }
+    return fetchParsedMintAccount(pair.securityMint, rpcOptions).then(
+      (account) => inputMintMetaFromAccount(pair.securityMint, account),
+    );
+  }
+
+  private async finalizeLiveIssuerEligibility(params: {
+    readonly pair: EligibleTradePair;
+    readonly solanaMint: ParsedSolanaMintAccount;
+    readonly baseInputMintMeta: InputMintMetadata;
+    readonly prefetchedMembership: IssuerMembershipCheck | null;
+    readonly prefetchedSecurityAccount: ParsedSolanaMintAccount | null;
+    readonly prefetchedIdentityFailure: SecurityIdentityFailure | undefined;
+    readonly cachedIssuer:
+      | Awaited<ReturnType<typeof discoverStocks>>
+      | undefined;
+    readonly timeoutMs: number;
+    readonly requiredMinSlot: number | undefined;
+  }): Promise<{
+    readonly issuerMints: Map<string, IssuerListedMint>;
+    readonly partial: boolean;
+    readonly securityIdentityFailure: SecurityIdentityFailure | undefined;
+  }> {
+    const finalSecurityAccount =
+      params.pair.direction === 'BUY'
+        ? params.solanaMint
+        : (params.baseInputMintMeta.account ??
+          buildDegradedSolanaMint(params.pair.securityMint));
+    const membership =
+      params.prefetchedMembership ??
+      (await this.resolveSecurityMembership(
+        params.pair.securityMint,
+        finalSecurityAccount.metadataUri,
+        params.timeoutMs,
+      ));
+    let securityIdentityFailure = this.checkEligibilityResult(
+      params.pair,
+      finalSecurityAccount,
+      membership,
+      false,
+    );
+    if (
+      securityIdentityFailure === undefined &&
+      params.pair.direction === 'BUY' &&
+      params.prefetchedIdentityFailure !== undefined &&
+      params.prefetchedSecurityAccount !== null &&
+      isSameOrOlderSlot(
+        finalSecurityAccount.slot,
+        params.prefetchedSecurityAccount.slot,
+      )
+    ) {
+      securityIdentityFailure = params.prefetchedIdentityFailure;
+    }
+    if (
+      securityIdentityFailure === undefined &&
+      params.requiredMinSlot !== undefined
+    ) {
+      this.assertSecurityAccountFreshForMint(
+        params.pair.securityMint,
+        finalSecurityAccount,
+        params.requiredMinSlot,
+      );
+    }
+    const issuerMints = new Map<string, IssuerListedMint>(
+      params.cachedIssuer ? params.cachedIssuer.mints : [],
+    );
+    if (membership.status === 'LISTED') {
+      issuerMints.set(membership.entry.mint, membership.entry);
+    }
+    return {
+      issuerMints,
+      partial:
+        membership.status === 'UNAVAILABLE' &&
+        securityIdentityFailure === undefined,
+      securityIdentityFailure,
+    };
+  }
+
+  private buildSecurityRpcOptions(
+    securityMint: string,
+    rpcOptions: SolanaRpcOptions,
+  ): {
+    readonly requiredMinSlot: number | undefined;
+    readonly securityRpcOptions: SolanaRpcOptions;
+  } {
+    const requiredMinSlot = this.getMinContextSlotForSecurityMint(securityMint);
+    return {
+      requiredMinSlot,
+      securityRpcOptions:
+        requiredMinSlot !== undefined
+          ? { ...rpcOptions, minContextSlot: requiredMinSlot }
+          : rpcOptions,
+    };
+  }
+
+  private shouldPrefetchInputMarket(
+    request: SolanaGuardRequest,
+    pair: EligibleTradePair,
+  ): boolean {
+    if (request.inputMint === request.mint) return false;
+    const isSellSeededToUnseeded =
+      OFFLINE_RWA_SEED_MINTS[request.inputMint] !== undefined &&
+      OFFLINE_RWA_SEED_MINTS[request.mint] === undefined;
+    const hasMarketProvider =
+      this.config.coingeckoMode !== undefined ||
+      this.config.marketProvider !== undefined;
+    const isNonUsdcBuy =
+      pair.direction === 'BUY' &&
+      pair.settlementMint !== USDC_MINT &&
+      hasMarketProvider;
+    return isSellSeededToUnseeded || isNonUsdcBuy;
+  }
+
   private async evaluateLiveGuard(
     request: SolanaGuardRequest,
+    pair: EligibleTradePair,
+    options: { readonly bypassEquityCaches?: boolean | undefined } = {},
   ): Promise<InternalGuardEntry> {
     const timeoutMs =
       this.config.collectorTimeoutMs ?? DEFAULT_COLLECTOR_TIMEOUT_MS;
-    const nowMs = (this.config.now ?? (() => Date.now()))();
+    const nowMs = this.nowMs();
     const rpcOptions: SolanaRpcOptions = {
       rpcUrl: this.config.solanaRpcUrl,
       fallbackRpcUrl: this.config.solanaRpcFallbackUrl,
       timeoutMs,
+      ...(this.config.now !== undefined ? { now: this.config.now } : {}),
     };
-    const shouldPrefetchInputCoinGecko =
-      request.inputMint !== request.mint &&
-      OFFLINE_RWA_SEED_MINTS[request.inputMint] !== undefined &&
-      OFFLINE_RWA_SEED_MINTS[request.mint] === undefined;
+    const initialSecurityRpc = this.buildSecurityRpcOptions(
+      pair.securityMint,
+      rpcOptions,
+    );
+    const cachedIssuer = this.issuerCache.get('issuer');
+    const isKnownOrWarmMint =
+      OFFLINE_RWA_SEED_MINTS[pair.securityMint] !== undefined ||
+      cachedIssuer?.mints.has(pair.securityMint) === true;
+
+    const coldPrecheck = isKnownOrWarmMint
+      ? null
+      : await this.runColdSecurityPrecheck(
+          pair,
+          initialSecurityRpc.securityRpcOptions,
+          timeoutMs,
+        );
+    const prefetchedSecurityAccount = coldPrecheck?.securityAccount ?? null;
+    const prefetchedMembership = coldPrecheck?.membership ?? null;
+
+    // Recompute slot floor after cold precheck so any rejection slot propagates
+    // to both primary and fallback RPC calls on the second read.
+    const { requiredMinSlot, securityRpcOptions } =
+      this.buildSecurityRpcOptions(pair.securityMint, rpcOptions);
+
+    const shouldPrefetchInputMarket = this.shouldPrefetchInputMarket(
+      request,
+      pair,
+    );
 
     const cgOpts = {
       mode: this.config.coingeckoMode ?? 'auto',
@@ -2950,6 +4364,12 @@ export class SolanaGuardService {
       demoApiKey: this.config.coingeckoDemoApiKey,
       timeoutMs,
     };
+
+    const inputMintPromise = this.buildLiveInputMintPromise(
+      pair,
+      prefetchedSecurityAccount,
+      pair.direction === 'SELL' ? securityRpcOptions : rpcOptions,
+    );
 
     const [
       cgSettled,
@@ -2961,7 +4381,7 @@ export class SolanaGuardService {
       this.market(request.mint, cgOpts),
       fetchSolanaMintTelemetry(
         request.mint,
-        rpcOptions,
+        pair.direction === 'BUY' ? securityRpcOptions : rpcOptions,
         this.config.coingeckoMode ? undefined : this.holders,
       ),
       simulateRoundTripOrder(
@@ -2972,10 +4392,8 @@ export class SolanaGuardService {
         },
         { apiKey: this.config.jupiterApiKey, timeoutMs },
       ),
-      request.inputMint === request.mint
-        ? Promise.resolve<InputMintMetadata | null>(null)
-        : this.resolveInputMintMetadata(request.inputMint, 'live', rpcOptions),
-      shouldPrefetchInputCoinGecko
+      inputMintPromise,
+      shouldPrefetchInputMarket
         ? this.market(request.inputMint, cgOpts)
         : Promise.resolve<ParsedCoinGeckoTelemetry | null>(null),
     ]);
@@ -2984,10 +4402,15 @@ export class SolanaGuardService {
       cgSettled.status === 'fulfilled'
         ? cgSettled.value
         : buildDegradedCoinGecko(request.mint);
-    const solanaMint =
+    const secondSolanaMint =
       rpcSettled.status === 'fulfilled'
         ? rpcSettled.value.mintAccount
         : buildDegradedSolanaMint(request.mint);
+    const solanaMint = selectEffectiveBuyMintAccount(
+      pair,
+      coldPrecheck,
+      secondSolanaMint,
+    );
     const excludedPoolAddresses = new Set(coingecko.knownPoolAddresses);
     const largestAccounts =
       rpcSettled.status === 'fulfilled'
@@ -3011,22 +4434,29 @@ export class SolanaGuardService {
       solanaMint,
       inputMintSettled,
     );
-    const { mints: issuerMints, partial } = await this.guardIssuers(
-      request,
-      solanaMint,
-      baseInputMintMeta,
-      timeoutMs,
-    );
+    const { issuerMints, partial, securityIdentityFailure } =
+      await this.finalizeLiveIssuerEligibility({
+        pair,
+        solanaMint,
+        baseInputMintMeta,
+        prefetchedMembership,
+        prefetchedSecurityAccount,
+        prefetchedIdentityFailure: coldPrecheck?.securityIdentityFailure,
+        cachedIssuer,
+        timeoutMs,
+        requiredMinSlot,
+      });
     const inputCoinGeckoPrefetched =
       inputCgSettled.status === 'fulfilled'
         ? inputCgSettled.value
-        : shouldPrefetchInputCoinGecko
+        : shouldPrefetchInputMarket
           ? buildDegradedCoinGecko(request.inputMint)
           : null;
 
     const xstockEval = await this.resolveLiveXStockEvaluation({
       jupiter,
       request,
+      pair,
       solanaMint,
       coingecko,
       inputMintMeta: baseInputMintMeta,
@@ -3034,11 +4464,22 @@ export class SolanaGuardService {
       issuerMints,
       timeoutMs,
       nowMs,
+      bypassEquityCaches: options.bypassEquityCaches,
     });
     const inputMintMeta: InputMintMetadata =
       baseInputMintMeta.symbol === xstockEval.resolvedInputSymbol
         ? baseInputMintMeta
         : { ...baseInputMintMeta, symbol: xstockEval.resolvedInputSymbol };
+    const settlementUsdPrice1e8 = resolveSettlementUsdPrice1e8(
+      pair,
+      coingecko,
+      inputCoinGeckoPrefetched,
+    );
+    const { securityDecimals, settlementDecimals } = resolveTradeDecimals(
+      pair,
+      solanaMint,
+      inputMintMeta,
+    );
 
     const dataMode = !this.config.coingeckoMode
       ? 'LIVE'
@@ -3074,17 +4515,33 @@ export class SolanaGuardService {
       inputMintMeta,
       partial,
       listedRwaMints: new Set(issuerMints.keys()),
+      ...(securityIdentityFailure ? { securityIdentityFailure } : {}),
+      securityAccountSlot:
+        pair.direction === 'BUY'
+          ? solanaMint.slot
+          : (inputMintMeta.account?.slot ?? null),
+      ...(xstockEval.xstockSymbol !== undefined
+        ? { xstockSymbol: xstockEval.xstockSymbol }
+        : {}),
+      settlementUsdPrice1e8,
+      securityDecimals,
+      settlementDecimals,
     });
   }
 
   private async evaluateReplaySnapshot(
     request: SolanaGuardRequest,
+    pair: EligibleTradePair,
   ): Promise<InternalGuardEntry> {
     const loaded: LoadedReplaySnapshot | null = findReplaySnapshotByMintOrId(
       request.mint,
       this.config.replayDir,
     );
-    if (!loaded) {
+    if (
+      !loaded ||
+      loaded.snapshot.mint !== request.mint ||
+      loaded.snapshot.inputMint !== request.inputMint
+    ) {
       throw new ReplayFixtureNotFoundError(request.mint);
     }
 
@@ -3109,6 +4566,25 @@ export class SolanaGuardService {
       snapshot.mint,
       snapshot.sources.solanaMintAccount,
     );
+    const seed = OFFLINE_RWA_SEED_MINTS[snapshot.mint];
+    const replayMembership: IssuerMembershipCheck = seed
+      ? {
+          status: 'LISTED',
+          entry: {
+            mint: seed.mint,
+            symbol: seed.symbol,
+            underlyingTicker: seed.underlyingTicker,
+          },
+          source: 'XSTOCKS_V2',
+        }
+      : { status: 'UNLISTED' };
+    const securityIdentityFailure = this.checkEligibilityResult(
+      pair,
+      solanaMint,
+      replayMembership,
+      true,
+    );
+
     const excludedPoolAddresses = new Set(coingecko.knownPoolAddresses);
     const largestAccounts = recomputeLargestAccountsExcluding(
       parseLargestAccountsRaw(
@@ -3165,7 +4641,7 @@ export class SolanaGuardService {
     return this.assembleGuardResponse({
       request: {
         ...request,
-        inputMint: snapshot.inputMint,
+        inputMint: request.inputMint,
         amountAtomic: snapshot.defaultAmountAtomic,
       },
       dataMode: 'RECORDED_REPLAY',
@@ -3177,6 +4653,7 @@ export class SolanaGuardService {
       jupiter,
       xstock,
       inputMintMeta,
+      ...(securityIdentityFailure ? { securityIdentityFailure } : {}),
     });
   }
 
@@ -3189,6 +4666,9 @@ export class SolanaGuardService {
     const evaluation = await evaluateSolanaSniperRules({
       disabled,
       held,
+      ...(params.securityIdentityFailure
+        ? { securityIdentityFailure: params.securityIdentityFailure }
+        : {}),
       replay,
       neutral: params.dataMode === 'LIVE',
       mint: params.request.mint,
@@ -3355,12 +4835,20 @@ export class SolanaGuardService {
       buildFeeConfigForInputMint(params.request.inputMint, this.config, false),
     );
 
+    const confirmedHalted =
+      params.xstock.isTradingHalted ||
+      params.xstock.executionEvidence?.confirmedHalted === true;
     const safeRoute: SolanaGuardResponse['safeRoute'] = {
       allowed:
-        evaluation.verdict !== 'BLOCK_RISK' && evaluation.verdict !== 'NO_POOL',
+        !params.securityIdentityFailure &&
+        !confirmedHalted &&
+        evaluation.verdict !== 'BLOCK_RISK' &&
+        evaluation.verdict !== 'NO_POOL',
       requiresCautionAck:
-        evaluation.verdict === 'CAUTION' ||
-        evaluation.verdict === 'WAIT_STALE_NAV',
+        !params.securityIdentityFailure &&
+        !confirmedHalted &&
+        (evaluation.verdict === 'CAUTION' ||
+          evaluation.verdict === 'WAIT_STALE_NAV'),
       protocolFeeBps: feeResolution.protocolFeeBps,
       protocolFeeNotice: feeResolution.notice,
       buildEndpoint: '/api/v1/swap/build',
@@ -3400,6 +4888,25 @@ export class SolanaGuardService {
     return {
       response,
       slot: params.solanaMint.slot ?? 0,
+      ...(params.securityAccountSlot !== undefined
+        ? { securityAccountSlot: params.securityAccountSlot }
+        : {}),
+      inputMintMeta: params.inputMintMeta,
+      ...(params.xstock.executionEvidence !== undefined
+        ? { equityEvidence: params.xstock.executionEvidence }
+        : {}),
+      ...(params.xstockSymbol !== undefined
+        ? { xstockSymbol: params.xstockSymbol }
+        : {}),
+      ...(params.settlementUsdPrice1e8 !== undefined
+        ? { settlementUsdPrice1e8: params.settlementUsdPrice1e8 }
+        : {}),
+      ...(params.securityDecimals !== undefined
+        ? { securityDecimals: params.securityDecimals }
+        : {}),
+      ...(params.settlementDecimals !== undefined
+        ? { settlementDecimals: params.settlementDecimals }
+        : {}),
     };
   }
 }
